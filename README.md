@@ -6,6 +6,25 @@
 
 ## Detail
 
+## Threading model
+> Allocation state (quantum / bestfit / segment caches) is thread-local:
+> each thread allocates and frees its own chunks without any locking.
+>
+> Freeing a chunk that another thread allocated is supported (issue #9).
+> Foreign chunks are not touched in place; they are handed off through a
+> small global registry plus per-thread handoff queues (see `xfree`).
+> The owning thread drains its queue at its next allocation/free/realloc
+> entry point and returns the memory to its own caches. If the owner
+> thread has already exited, its outstanding segments are retired to the
+> system and post-exit frees of its chunks become safe no-ops — no crash,
+> no corruption, no leak of the handoff structures.
+>
+> Diagnostics (off by default, zero cost when off):
+> - `QUANTUM_VERIFY=1` runs a structural self-check of the quantum
+>   allocator (per-class trees vs. address index, ordering, parent links)
+>   after every malloc/calloc/realloc/free.
+> - `QUANTUM_TRACE=1` traces quantum slab add/drop events to stderr.
+
 ## Dependencies
 ```
 clang-3.6

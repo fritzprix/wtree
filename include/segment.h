@@ -26,6 +26,20 @@ typedef struct {
 	void*             ext_ctx;        // external context header
 } segmentRoot_t;
 
+/*
+ * maximum number of segment ranges tracked per segment cache.
+ * each segment is at least SEGMENT_MIN_SIZE (16MB), so this allows
+ * up to 8GB of segments per cache before bailing out.
+ */
+#ifndef XSEG_RANGE_CAP
+#define XSEG_RANGE_CAP			512
+#endif
+
+typedef struct {
+	void*			base;		/* segment base address */
+	size_t			sz;			/* segment size in bytes */
+} segmentRange_t;
+
 typedef struct {
 	rbtreeNode_t     rbnode;         // segment cache red black tree node
 	rbtreeRoot_t     addr_rbroot;    // address lookup tree
@@ -35,6 +49,8 @@ typedef struct {
 	segmentRoot_t*    root;           // reference to parent segroot
 	void*             bootstrap_seg;  // reference to segment which contains this cache header
 	void*             ext_ctx;
+	segmentRange_t    ranges[XSEG_RANGE_CAP];	// sorted segment ranges for fast containment check
+	int               range_cnt;		// number of valid entries in ranges
 } segmentCache_t;
 
 extern void segment_root_init(segmentRoot_t* root, void* ext_ctx, wt_map_func_t mapper, wt_unmap_func_t unmapper);

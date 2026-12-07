@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <string.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 #include "../wt.h"
 
@@ -77,16 +78,10 @@ struct quantum_node {
 	};
 };
 
-struct getsz_arg {
-	void*  chunk;
-	size_t sz;
-};
-
 const size_t QMAP_UNIT_OFFSET = (sizeof(qmap_t) << 3);
 
 static DECLARE_TRAVERSE_CALLBACK(try_purge_for_each_qnode);
 static DECLARE_TRAVERSE_CALLBACK(for_each_quantum_print);
-static DECLARE_TRAVERSE_CALLBACK(find_chunk_size);
 static DECLARE_WTREE_TRAVERSE_CALLBACK(force_purge_for_each_pool);
 
 
@@ -103,6 +98,234 @@ static quantumNode_t* quantum_node_rotate_right(quantumNode_t* qnode);
 static quantumNode_t* quantum_node_rotate_left(quantumNode_t* qnode);
 static void quantum_node_print_rc(quantumNode_t* qnode, int level);
 static void quantum_node_print(quantumNode_t* qnode,int level);
+
+
+/* ------------------------------------------------------------------------
+ * debug verification helpers (diagnostics for issue #9 work).
+ * Enabled at runtime via the QUANTUM_VERIFY environment variable.
+ * ---------------------------------------------------------------------- */
+#define DBG_MAX_NODES 4096
+
+static __thread quantumNode_t* dbg_arr[DBG_MAX_NODES];
+static __thread int dbg_n;
+static __thread void* dbg_cover_chunk;
+static __thread int dbg_covered_rb;
+static __thread int dbg_covered_cl;
+
+static DECLARE_TRAVERSE_CALLBACK(dbg_collect_addr_cb) {
+	(void) order;
+	(void) arg;
+	if(!node)
+		return TRAVERSE_BREAK;
+	quantumNode_t* qnode = container_of(node, quantumNode_t, addr_rbnode);
+	if(dbg_n >= DBG_MAX_NODES)
+		return TRAVERSE_BREAK;   /* also stops runaway traversals (cycles) */
+	dbg_arr[dbg_n++] = qnode;
+	return TRAVERSE_OK;
+}
+
+static void dbg_collect_class_rc(quantumNode_t* q) {
+	if(!q)
+		return;
+	dbg_collect_class_rc(q->left);
+	if(dbg_n < DBG_MAX_NODES)
+		dbg_arr[dbg_n++] = q;
+	dbg_collect_class_rc(q->right);
+}
+
+static DECLARE_TRAVERSE_CALLBACK(dbg_collect_class_cb) {
+	(void) order;
+	(void) arg;
+	if(!node)
+		return TRAVERSE_BREAK;
+	quantum_t* qt = container_of(node, quantum_t, qtree_node);
+	dbg_collect_class_rc(qt->entry);
+	return TRAVERSE_OK;
+}
+
+static DECLARE_TRAVERSE_CALLBACK(dbg_cover_addr_cb) {
+	(void) order;
+	(void) arg;
+	if(!node)
+		return TRAVERSE_BREAK;
+	quantumNode_t* qnode = container_of(node, quantumNode_t, addr_rbnode);
+	if(dbg_cover_chunk >= (void*) qnode && dbg_cover_chunk < qnode->top)
+		dbg_covered_rb++;
+	return TRAVERSE_OK;
+}
+
+static void dbg_cover_class_rc(quantumNode_t* q) {
+	if(!q)
+		return;
+	if(dbg_cover_chunk >= (void*) q && dbg_cover_chunk < q->top)
+		dbg_covered_cl++;
+	dbg_cover_class_rc(q->left);
+	dbg_cover_class_rc(q->right);
+}
+
+static DECLARE_TRAVERSE_CALLBACK(dbg_cover_class_cb) {
+	(void) order;
+	(void) arg;
+	if(!node)
+		return TRAVERSE_BREAK;
+	quantum_t* qt = container_of(node, quantum_t, qtree_node);
+	dbg_cover_class_rc(qt->entry);
+	return TRAVERSE_OK;
+}
+
+static const char* dbg_verify_where = "?";
+
+/*
+ * check that every node of a class tree has a parent pointer consistent
+ * with the tree structure reachable from its root (root -> parent NULL,
+ * every non-root node linked back by its parent).
+ */
+static void dbg_check_tree_rc(quantumNode_t* q, quantumNode_t* expected_parent) {
+	if(!q)
+		return;
+	if(q->parent != expected_parent) {
+		printf("VERIFY[%s]: node %lx (class %u) parent=%lx expected=%lx\n",
+			dbg_verify_where, (size_t) q, (unsigned) q->quantum,
+			(size_t) q->parent, (size_t) expected_parent);
+	} else if(q->parent && q->parent->left != q && q->parent->right != q) {
+		printf("VERIFY[%s]: node %lx (class %u) parent %lx does not link back\n",
+			dbg_verify_where, (size_t) q, (unsigned) q->quantum, (size_t) q->parent);
+	}
+	dbg_check_tree_rc(q->left, q);
+	dbg_check_tree_rc(q->right, q);
+}
+
+static DECLARE_TRAVERSE_CALLBACK(dbg_check_class_cb) {
+	(void) order;
+	(void) arg;
+	if(!node)
+		return TRAVERSE_BREAK;
+	quantum_t* qt = container_of(node, quantum_t, qtree_node);
+	dbg_check_tree_rc(qt->entry, NULL);
+	return TRAVERSE_OK;
+}
+
+static int dbg_ptr_cmp(const void* pa, const void* pb) {
+	const quantumNode_t* a = *(quantumNode_t* const*) pa;
+	const quantumNode_t* b = *(quantumNode_t* const*) pb;
+	if((size_t) a < (size_t) b) return -1;
+	if((size_t) a > (size_t) b) return 1;
+	return 0;
+}
+
+/* trace toggle for structural mutations of the per-class trees */
+static __thread int dbg_trace_enabled = -1;
+static int dbg_trace_on(void) {
+	if(dbg_trace_enabled < 0)
+		dbg_trace_enabled = getenv("QUANTUM_TRACE") ? 1 : 0;
+	return dbg_trace_enabled;
+}
+#define DBG_TRACE(...) do { if(dbg_trace_on()) { fprintf(stderr, __VA_ARGS__); } } while(0)
+
+/*
+ * walk the parent chain of qnode; verify every back-link actually points
+ * back. prints violations. returns the depth reached (capped at 64).
+ */
+static int dbg_check_parent_chain(quantumNode_t* qnode, const char* where) {
+	int depth = 0;
+	quantumNode_t* p = qnode->parent;
+	while(p && depth < 64) {
+		if(p->left != qnode && p->right != qnode) {
+			printf("VERIFY[%s]: parent chain broken: %lx's parent %lx does not link back\n",
+				where, (size_t) qnode, (size_t) p);
+			return depth;
+		}
+		qnode = p;
+		p = p->parent;
+		depth++;
+	}
+	if(p) {
+		printf("VERIFY[%s]: parent chain of %lx exceeds 64 hops (cycle?)\n", where, (size_t) qnode);
+	}
+	return depth;
+}
+
+/*
+ * verify that addr_rbroot (global address lookup) and the per-class slab
+ * trees contain exactly the same set of slabs, and that addr_rbroot is
+ * structurally a valid BST (in-order traversal strictly ascending).
+ * prints diagnostics and returns non-zero on any inconsistency.
+ */
+int quantum_debug_verify(quantumRoot_t* root, const char* where) {
+	static int enabled = -1;
+	if(enabled < 0)
+		enabled = getenv("QUANTUM_VERIFY") ? 1 : 0;
+	if(!enabled || !root)
+		return 0;
+
+	/* collect from addr_rbroot in in-order (traversal order matters) */
+	dbg_n = 0;
+	cdsl_rbtreeTraverse(&root->addr_rbroot, dbg_collect_addr_cb, ORDER_INC, root);
+	int rb_n = dbg_n;
+
+	int order_ok = 1;
+	for(int i = 1; i < rb_n; i++) {
+		if((size_t) dbg_arr[i-1] >= (size_t) dbg_arr[i]) {
+			order_ok = 0;
+			break;
+		}
+	}
+
+	quantumNode_t* rb_sorted[DBG_MAX_NODES];
+	memcpy(rb_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) rb_n);
+	qsort(rb_sorted, (size_t) rb_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
+
+	/* collect from the per-class trees */
+	dbg_n = 0;
+	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_collect_class_cb, ORDER_INC, root);
+	int cl_n = dbg_n;
+	quantumNode_t* cl_sorted[DBG_MAX_NODES];
+	memcpy(cl_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) cl_n);
+	qsort(cl_sorted, (size_t) cl_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
+
+	int ok = 1;
+	dbg_verify_where = where;
+	if(!order_ok) {
+		printf("VERIFY[%s]: addr_rbroot in-order NOT strictly ascending - rbtree corrupted or duplicate keys\n", where);
+		ok = 0;
+	}
+	if(rb_n != cl_n) {
+		printf("VERIFY[%s]: slab count mismatch: addr_rbroot=%d class-trees=%d\n", where, rb_n, cl_n);
+		ok = 0;
+	}
+	int i = 0, j = 0;
+	while(i < rb_n && j < cl_n) {
+		if(rb_sorted[i] == cl_sorted[j]) {
+			i++; j++;
+		} else if((size_t) rb_sorted[i] < (size_t) cl_sorted[j]) {
+			printf("VERIFY[%s]: slab %lx (class %u) in addr_rbroot but MISSING from class tree (free %u/%u)\n",
+				where, (size_t) rb_sorted[i], (unsigned) rb_sorted[i]->quantum,
+				rb_sorted[i]->free_cnt, rb_sorted[i]->qcnt);
+			ok = 0; i++;
+		} else {
+			printf("VERIFY[%s]: slab %lx (class %u) in class tree but MISSING from addr_rbroot (free %u/%u)\n",
+				where, (size_t) cl_sorted[j], (unsigned) cl_sorted[j]->quantum,
+				cl_sorted[j]->free_cnt, cl_sorted[j]->qcnt);
+			dbg_check_parent_chain(cl_sorted[j], where);
+			ok = 0; j++;
+		}
+	}
+	for(; i < rb_n; i++) {
+		printf("VERIFY[%s]: addr_rbroot-only tail slab %lx\n", where, (size_t) rb_sorted[i]);
+		ok = 0;
+	}
+	for(; j < cl_n; j++) {
+		printf("VERIFY[%s]: class-tree-only tail slab %lx\n", where, (size_t) cl_sorted[j]);
+		ok = 0;
+	}
+	/* parent-pointer consistency of every class tree */
+	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_check_class_cb, ORDER_INC, root);
+	if(!ok) {
+		printf("VERIFY[%s]: thread %lx\n", where, (size_t) pthread_self());
+		quantum_print(root);
+	}
+	return ok;
+}
 
 
 void quantum_root_init(quantumRoot_t* root, wt_map_func_t mapper, wt_unmap_func_t unmapper) {
@@ -150,12 +373,28 @@ void* quantum_reclaim_chunk(quantumRoot_t* root, ssize_t sz) {
 
 
 size_t quantum_get_chunk_size(quantumRoot_t* root, void* chunk) {
-	if(!root) return 0;
-	struct getsz_arg arg;
-	arg.chunk = chunk;
-	arg.sz = 0;
-	cdsl_rbtreeTraverseTarget(&root->addr_rbroot,find_chunk_size, (trkey_t) chunk, &arg);
-	return arg.sz;
+	if(!root || !chunk) return 0;
+
+	/*
+	 * find the quantum node whose slab [qnode, qnode->top) contains the
+	 * chunk, using the same manual red-black tree descent as
+	 * quantum_free_chunk. The previous implementation relied on
+	 * cdsl_rbtreeTraverseTarget, which only invokes its callback on an
+	 * exact key match - interior chunks were never found and the size
+	 * query silently returned 0.
+	 */
+	rbtreeNode_t* cnode = cdsl_rbtreeTop(&root->addr_rbroot);
+	while(cnode) {
+		quantumNode_t* qnode = container_of(cnode, quantumNode_t, addr_rbnode);
+		if((size_t) chunk < (size_t) qnode) {
+			cnode = cdsl_rbtreeGoLeft(cnode);
+		} else if((size_t) chunk >= (size_t) qnode->top) {
+			cnode = cdsl_rbtreeGoRight(cnode);
+		} else {
+			return qnode->quantum;
+		}
+	}
+	return 0;
 }
 
 
@@ -192,7 +431,31 @@ int quantum_free_chunk(quantumRoot_t* root, void* chunk) {
 						exit(-1);
 					}
 					quantum = container_of(quantum, quantum_t, qtree_node);
+					if(qnode->left || qnode->right) {
+						/*
+						 * the root slab is fully free but this quantum class
+						 * still owns other slabs. Clearing the entry pointer
+						 * here would orphan the whole subtree (leak), so keep
+						 * the tree - the freed units stay reusable.
+						 */
+						DBG_TRACE("QKEEP-ROOT slab %lx class %u free %u/%u thread %lx\n",
+							(size_t) qnode, (unsigned) qnode->quantum, qnode->free_cnt, qnode->qcnt, (size_t) pthread_self());
+						return TRUE;
+					}
+					/*
+					 * the only slab of this quantum class became fully free:
+					 * reclaim it. (The previous implementation only cleared
+					 * the entry pointer and leaked the slab.)
+					 */
+					DBG_TRACE("QDROP-ROOT-LEAF slab %lx class %u thread %lx\n",
+						(size_t) qnode, (unsigned) qnode->quantum, (size_t) pthread_self());
+					cdsl_rbtreeDelete(&root->addr_rbroot, (trkey_t) qnode);
 					quantum->entry = NULL;
+					wtreeNode_t* free_q = wtree_nodeInit(&root->quantum_pool, qnode, (size_t) qnode->top - (size_t) qnode, NULL);
+					wtree_addNode(&root->quantum_pool, free_q, TRUE, &depth);
+					if(depth > QUANTUM_POOL_PURGE_DEPTH_THRESHOLD) {
+						wtree_purge(&root->quantum_pool);
+					}
 					return TRUE;
 				}
 
@@ -207,6 +470,9 @@ int quantum_free_chunk(quantumRoot_t* root, void* chunk) {
 					nchild->parent = qnode->parent;
 				}
 
+				DBG_TRACE("QSPLICE slab %lx class %u parent %lx nchild %lx free %u/%u thread %lx\n",
+					(size_t) qnode, (unsigned) qnode->quantum, (size_t) qnode->parent,
+					(size_t) nchild, qnode->free_cnt, qnode->qcnt, (size_t) pthread_self());
 				// free quantum node to quantum pool
 				// delete linkage from the parent node
 				if(qnode->parent->right == qnode) {
@@ -230,7 +496,16 @@ int quantum_free_chunk(quantumRoot_t* root, void* chunk) {
 			return TRUE;
 		}
 	}
-	fprintf(stderr, "invalid chunk is freed %lx\n", (size_t) chunk);
+	fprintf(stderr, "invalid chunk is freed %lx (thread %lx)\n", (size_t) chunk, (size_t) pthread_self());
+	/* diagnostic: which trees (if any) hold a slab covering this chunk? */
+	dbg_cover_chunk = chunk;
+	dbg_covered_rb = 0;
+	dbg_covered_cl = 0;
+	cdsl_rbtreeTraverse(&root->addr_rbroot, dbg_cover_addr_cb, ORDER_INC, root);
+	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_cover_class_cb, ORDER_INC, root);
+	fprintf(stderr, "DBG coverage of %lx: addr_rbroot=%d class_trees=%d\n",
+		(size_t) chunk, dbg_covered_rb, dbg_covered_cl);
+	quantum_debug_verify(root, "invalid-chunk");
 	quantum_print(root);
 	exit(-1);
 }
@@ -306,26 +581,24 @@ static void quantum_node_init(quantumNode_t* node, uint16_t qsz, ssize_t hsz, BO
 	qmap_t *map = node->map;
 
 	/*
-	 * clear bitmap for occupied area used by header
+	 * clear bitmap for occupied area used by header.
+	 *
+	 * The header spans ceil(hsz / qsz) units, so exactly that many bits
+	 * must be cleared. The previous loop marked floor((hsz - 1) / qsz)
+	 * units - always one short - so the last header unit stayed marked
+	 * free and became allocatable. That unit overlaps the tail of
+	 * quantumNode_t (the bitmap words themselves), letting user writes
+	 * through it corrupt the slab bitmap.
 	 */
-	uint16_t shift_cnt = 0;
-	size_t boffest = QMAP_UNIT_OFFSET * qsz;
-	while(hsz > boffest) {
-		hsz -= boffest;
-		node->qcnt -= QMAP_UNIT_OFFSET;
-		*map = 0;
-		map++;
-	}
-
-
-	while((hsz = hsz - qsz) > 0) {
+	while(hsz > 0) {
 		*map &= ~msk;
 		msk <<= 1;
+		if(msk == 0) {
+			map++;
+			msk = 1;
+		}
 		node->qcnt--;
-	}
-	if(hsz > 0) {
-		fprintf(stderr, "unexpected header sz positive %u /w hsz : %ld\n",qsz,hsz);
-		exit(-1);
+		hsz -= (ssize_t) qsz;
 	}
 
 	node->free_cnt = node->qcnt;
@@ -356,6 +629,8 @@ static void quantum_node_add(quantumRoot_t* root, quantum_t* quantum, quantumNod
 	quantum->entry = quantum_node_insert_rc(quantum->entry, qnode);
 	quantum->entry->parent = NULL;
 	cdsl_rbtreeInsert(&root->addr_rbroot, &qnode->addr_rbnode, FALSE);
+	DBG_TRACE("QADD slab %lx class %u entry %lx thread %lx\n",
+		(size_t) qnode, (unsigned) qnode->quantum, (size_t) quantum->entry, (size_t) pthread_self());
 }
 
 static quantumNode_t* quantum_node_insert_rc(quantumNode_t* parent, quantumNode_t* item) {
@@ -440,7 +715,18 @@ static void* quantum_node_alloc_unit(quantumNode_t* qnode) {
 	}
 	*cmap &= ~imap;
 	qnode->free_cnt--;
-	uint8_t* chnk = &((uint8_t*) qnode)[(offset + 1) * qnode->quantum];
+	/*
+	 * bit `offset` was just cleared, so the unit described by that bit is
+	 * unit #offset, i.e. located at qnode + offset * quantum. The previous
+	 * code returned qnode + (offset + 1) * quantum, which handed out the
+	 * unit *after* the one it marked occupied. Consequences: two callers
+	 * could receive the same unit (its bit stayed set as free), the marked
+	 * unit was leaked forever, and every free inflated free_cnt by one.
+	 * The inflated free_cnt could reach qcnt while units were still live,
+	 * triggering a premature slab collapse; the recycled slab then made
+	 * later frees of still-live chunks fail with "invalid chunk is freed".
+	 */
+	uint8_t* chnk = &((uint8_t*) qnode)[offset * qnode->quantum];
 	if((size_t) qnode->top < (size_t) chnk) {
 		exit(-1);
 	}
@@ -530,16 +816,6 @@ static DECLARE_TRAVERSE_CALLBACK(for_each_quantum_print) {
 	quantum_t* qt = container_of(node, quantum_t, qtree_node);
 	quantum_node_print_rc(qt->entry, 0);
 	return 0;
-}
-
-static DECLARE_TRAVERSE_CALLBACK(find_chunk_size) {
-	struct getsz_arg* gsz = (struct getsz_arg*) arg;
-	quantumNode_t* qnode = container_of(node, quantumNode_t, addr_rbnode);
-	if(((size_t) gsz->chunk < (size_t) qnode->top) && ((size_t) gsz->chunk > (size_t) qnode)) {
-		gsz->sz = qnode->quantum;
-		return TRAVERSE_BREAK;
-	}
-	return TRAVERSE_OK;
 }
 
 
