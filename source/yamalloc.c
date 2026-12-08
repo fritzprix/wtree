@@ -98,6 +98,7 @@ void* yam_realloc(void* chunk, size_t sz) {
 		} else {
 			nchunk = quantum_reclaim_chunk(&pt_cache.quantum_alloc, sz);
 		}
+		if(!nchunk) return NULL;
 		memcpy(nchunk, chunk, osz);
 		quantum_free_chunk(&pt_cache.quantum_alloc, chunk);
 		quantum_debug_verify(&pt_cache.quantum_alloc, "realloc");
@@ -108,15 +109,13 @@ void* yam_realloc(void* chunk, size_t sz) {
 	}
 
 	/*
-	 * The chunk was not allocated by the calling thread. Its size cannot be
-	 * determined safely from another thread, so the contents are NOT
-	 * preserved: allocate the requested chunk here and hand the old chunk
-	 * back to its owning thread (issue #9). Cross-thread realloc should be
-	 * avoided - let the owning thread realloc its own chunks.
+	 * The chunk does not belong to the calling thread. Its original size
+	 * cannot be queried safely without touching the owning thread's
+	 * lock-free allocator metadata, so we cannot preserve its contents.
+	 * Fail cleanly per realloc(3) semantics: return NULL and leave the
+	 * caller's original block intact (do not free chunk or drop data).
 	 */
-	nchunk = yam_malloc(sz);
-	yam_free(chunk);
-	return nchunk;
+	return NULL;
 }
 
 void* yam_calloc(size_t sz, size_t cnt) {
@@ -231,11 +230,12 @@ static void yam_destroy(void* chunk) {
 	xfree_ctx_t* xctx = pt_cache.xfree_ctx;
 
 	xfree_ctx_retire(xctx);
+	/* mark retired so segment_unmapper skips redundant unregister calls */
+	pt_cache.xfree_ctx = NULL;
 	segment_cleanup(&pt_cache.segment_cache);
 	bin_cache_unbind(&bin_root, bin_cache);
 	xfree_ctx_destroy(xctx);
 
-	pt_cache.xfree_ctx = NULL;
 	pt_cache.bestfit_alloc = NULL;
 }
 
@@ -305,7 +305,9 @@ static DECLARE_ONFREE(segment_unmapper) {
 //	return 0;
 	// withdraw the segment from the global registry BEFORE unmap'ing it,
 	// so that concurrent foreign frees can never hand off to a dead range
-	xfree_segment_unregister(addr);
+	// (skipped during yam_destroy where xfree_ctx_retire already removed all segments)
+	if(pt_cache.xfree_ctx)
+		xfree_segment_unregister(addr);
 	return munmap(addr, sz);
 }
 

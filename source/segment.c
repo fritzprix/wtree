@@ -39,8 +39,6 @@ typedef struct {
 	segment_t     segment_hdr;
 } segmentClr_t;
 
-static void segment_range_add(segmentCache_t* cache, trkey_t base, size_t sz);
-static void segment_range_del(segmentCache_t* cache, trkey_t base);
 static DECLARE_ONALLOCATE(segment_internal_mapper);
 static DECLARE_ONFREE(segment_internal_unmapper);
 static DECLARE_ONADDED(segment_internal_onadd);
@@ -100,30 +98,30 @@ BOOL segment_is_from_cache(segmentRoot_t* root, trkey_t cache_id, void* addr) {
 	cache = container_of(cache, segmentCache_t, rbnode);
 
 	/*
-	 * binary search the sorted segment ranges for the rightmost range whose
-	 * base is <= addr, then verify that addr falls inside [base, base + sz).
+	 * predecessor descent in addr_rbroot: find the rightmost segment whose
+	 * base address (addr_node.key) is <= addr, then verify that addr falls
+	 * inside [base, base + base_size).
 	 *
-	 * NOTE: the previous implementation used cdsl_rbtreeTraverseTarget with
-	 * the chunk address as the lookup key, but that API invokes the callback
-	 * only on an EXACT key match (the segment base address). Chunks lying
-	 * inside a segment - i.e. virtually every allocation - were therefore
-	 * reported as "not from cache", which misrouted quantum chunks into the
-	 * bestfit free path and corrupted the heap.
+	 * NOTE: the original implementation used cdsl_rbtreeTraverseTarget with
+	 * the chunk address as the lookup key, which only invokes its callback
+	 * on an EXACT key match (the segment base address), misrouting interior
+	 * chunks. Direct predecessor descent on addr_rbroot is O(log N) with no
+	 * fixed segment-count cap.
 	 */
-	int lo = 0, hi = cache->range_cnt - 1, idx = -1;
-	while(lo <= hi) {
-		int mid = lo + ((hi - lo) / 2);
-		if((size_t) cache->ranges[mid].base <= (size_t) addr) {
-			idx = mid;
-			lo = mid + 1;
+	rbtreeNode_t* cur = cdsl_rbtreeTop(&cache->addr_rbroot);
+	segment_t* best = NULL;
+	while(cur) {
+		if(cur->key <= (trkey_t) addr) {
+			best = container_of(cur, segment_t, addr_node);
+			cur = cdsl_rbtreeGoRight(cur);
 		} else {
-			hi = mid - 1;
+			cur = cdsl_rbtreeGoLeft(cur);
 		}
 	}
-	if(idx < 0) return FALSE;
+	if(!best) return FALSE;
 
-	size_t base = (size_t) cache->ranges[idx].base;
-	return ((size_t) addr >= base) && ((size_t) addr < base + cache->ranges[idx].sz);
+	size_t base = (size_t) best->addr_node.key;
+	return ((size_t) addr >= base) && ((size_t) addr < base + best->cache_node.base_size);
 }
 
 
@@ -207,45 +205,6 @@ void segment_cleanup(segmentRoot_t* root) {
 	}
 }
 
-/*
- * sorted-range bookkeeping for segment containment checks.
- * the arrays mirror the addr_rbroot bookkeeping (same onadded/onremoved
- * events) but allow O(logN) range containment queries for arbitrary
- * interior addresses, which the exact-key-match rbtree traversal could
- * not provide.
- */
-static void segment_range_add(segmentCache_t* cache, trkey_t base, size_t sz) {
-	if(!cache) return;
-	if(cache->range_cnt >= XSEG_RANGE_CAP) {
-		fprintf(stderr, "segment cache range overflow (cap %d)\n", XSEG_RANGE_CAP);
-		exit(-1);
-	}
-	int i = cache->range_cnt;
-	while(i > 0 && (size_t) cache->ranges[i - 1].base > (size_t) base) {
-		cache->ranges[i] = cache->ranges[i - 1];
-		i--;
-	}
-	cache->ranges[i].base = (void*) base;
-	cache->ranges[i].sz = sz;
-	cache->range_cnt++;
-}
-
-static void segment_range_del(segmentCache_t* cache, trkey_t base) {
-	if(!cache) return;
-	int idx = -1;
-	for(int i = 0; i < cache->range_cnt; i++) {
-		if((size_t) cache->ranges[i].base == (size_t) base) {
-			idx = i;
-			break;
-		}
-	}
-	if(idx < 0) return;
-	for(int i = idx; i < cache->range_cnt - 1; i++) {
-		cache->ranges[i] = cache->ranges[i + 1];
-	}
-	cache->range_cnt--;
-}
-
 static DECLARE_ONADDED(segment_internal_onadd) {
 	if(!ext_ctx || !node) return;
 
@@ -254,8 +213,6 @@ static DECLARE_ONADDED(segment_internal_onadd) {
 	cdsl_rbtreeNodeInit(&segment->addr_node, (trkey_t) segment->cache_node.top - segment->cache_node.base_size);
 	if(segment->cache_node.base_size) {
 		cdsl_rbtreeInsert(&segcache->addr_rbroot, &segment->addr_node, FALSE);
-		/* mirror the address tree with the sorted range array */
-		segment_range_add(segcache, segment->addr_node.key, segment->cache_node.base_size);
 	}
 }
 
@@ -265,8 +222,6 @@ static DECLARE_ONREMOVED(segment_internal_onremoved) {
 	segment_t* segment = container_of(node, segment_t, cache_node);
 	segmentCache_t* segcache = (segmentCache_t*) ext_ctx;
 	cdsl_rbtreeDelete(&segcache->addr_rbroot, segment->addr_node.key);
-	/* mirror the address tree with the sorted range array */
-	segment_range_del(segcache, segment->addr_node.key);
 }
 
 static DECLARE_ONALLOCATE(segment_internal_mapper) {

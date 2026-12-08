@@ -14,8 +14,11 @@
  *      the queued nodes; the chunk memory dies with the owner's munmap'ed
  *      segments), or
  *    - observes DYING / a missing segment and drops the chunk.
- *  A dropped chunk never leaks: its memory lives in a segment of the exiting
- *  owner, which segment_cleanup() has already returned to the OS.
+ *
+ *  No libc malloc/realloc/free is called anywhere in this file: all internal
+ *  metadata (contexts, segment records, handoff nodes) comes from static
+ *  pools with anonymous-mmap growth fallback so yamalloc never re-enters
+ *  system malloc (even under LD_PRELOAD).
  *
  *  Created on: Dec 7, 2026
  *      Author: fritzprix
@@ -26,46 +29,47 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "cdsl_rbtree.h"
 #include "../wt.h"
 
-/* upper bound for the retire scratch buffer growth loop */
-#define XFREE_RETIRE_KEY_INIT	256
+#define XFREE_SEG_POOL_INIT		4096
+#define XFREE_CTX_POOL_INIT		256
+#define XFREE_GROW_SLAB_SZ		((size_t) 65536)
 
 typedef struct xfree_seg {
-	rbtreeNode_t	node;		/* key = (trkey_t) base address */
-	void*			base;
-	size_t			sz;
-	xfree_ctx_t*	owner;
+	rbtreeNode_t		node;		/* key = (trkey_t) base address */
+	void*				base;
+	size_t				sz;
+	xfree_ctx_t*		owner;
+	struct xfree_seg*	owner_prev;	/* per-owner doubly linked list (guarded by reg_lock) */
+	struct xfree_seg*	owner_next;
 } xfree_seg_t;
 
-typedef struct {
-	xfree_ctx_t*	owner;		/* segments of this owner are collected */
-	trkey_t*		keys;		/* output buffer for collected keys */
-	int				count;
-	int				max;
-} xfree_key_buf_t;
-
 static pthread_mutex_t	reg_lock = PTHREAD_MUTEX_INITIALIZER;
-static rbtreeRoot_t	reg_root;
+static rbtreeRoot_t		reg_root;
+static xfree_seg_t		seg_pool[XFREE_SEG_POOL_INIT];
+static xfree_seg_t*		seg_free_head = NULL;	/* guarded by reg_lock */
 
-static xfree_node_t	reserve_pool[XFREE_RESERVE_MAX];
-static xfree_node_t*	reserve_head = NULL;
-static pthread_mutex_t reserve_lock = PTHREAD_MUTEX_INITIALIZER;
+static xfree_node_t		reserve_pool[XFREE_RESERVE_MAX];
+static xfree_node_t*	reserve_head = NULL;	/* guarded by reserve_lock */
+static xfree_ctx_t		ctx_pool[XFREE_CTX_POOL_INIT];
+static xfree_ctx_t*		ctx_free_head = NULL;	/* guarded by reserve_lock */
+static pthread_mutex_t	reserve_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int reserve_inited = 0;
+static pthread_once_t	xfree_init_once = PTHREAD_ONCE_INIT;
 
-static DECLARE_TRAVERSE_CALLBACK(xfree_collect_owner_keys);
-
-void xfree_init(void) {
-	if(reserve_inited)
-		return;
-	reserve_inited = 1;
-
+static void xfree_init_impl(void) {
+	pthread_mutex_lock(&reg_lock);
 	cdsl_rbtreeRootInit(&reg_root);
+	seg_free_head = NULL;
+	for(int i = XFREE_SEG_POOL_INIT - 1; i >= 0; i--) {
+		seg_pool[i].owner_next = seg_free_head;
+		seg_free_head = &seg_pool[i];
+	}
+	pthread_mutex_unlock(&reg_lock);
 
-	/* link up the global node reserve */
 	pthread_mutex_lock(&reserve_lock);
 	reserve_head = NULL;
 	for(int i = XFREE_RESERVE_MAX - 1; i >= 0; i--) {
@@ -73,16 +77,76 @@ void xfree_init(void) {
 		reserve_pool[i].next = reserve_head;
 		reserve_head = &reserve_pool[i];
 	}
+	ctx_free_head = NULL;
+	for(int i = XFREE_CTX_POOL_INIT - 1; i >= 0; i--) {
+		ctx_pool[i].next_free = ctx_free_head;
+		ctx_free_head = &ctx_pool[i];
+	}
 	pthread_mutex_unlock(&reserve_lock);
 }
 
+void xfree_init(void) {
+	pthread_once(&xfree_init_once, xfree_init_impl);
+}
+
+/* caller must hold reg_lock */
+static xfree_seg_t* xfree_seg_alloc_locked(void) {
+	if(!seg_free_head) {
+		void* slab = mmap(NULL, XFREE_GROW_SLAB_SZ, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if(slab == MAP_FAILED)
+			return NULL;
+		size_t cnt = XFREE_GROW_SLAB_SZ / sizeof(xfree_seg_t);
+		xfree_seg_t* arr = (xfree_seg_t*) slab;
+		for(size_t i = cnt; i > 0; i--) {
+			arr[i - 1].owner_next = seg_free_head;
+			seg_free_head = &arr[i - 1];
+		}
+	}
+	xfree_seg_t* seg = seg_free_head;
+	seg_free_head = seg->owner_next;
+	seg->owner_prev = NULL;
+	seg->owner_next = NULL;
+	return seg;
+}
+
+/* caller must hold reg_lock */
+static void xfree_seg_free_locked(xfree_seg_t* seg) {
+	seg->owner = NULL;
+	seg->owner_prev = NULL;
+	seg->owner_next = seg_free_head;
+	seg_free_head = seg;
+}
+
 xfree_ctx_t* xfree_ctx_create(void) {
-	xfree_ctx_t* ctx = (xfree_ctx_t*) malloc(sizeof(xfree_ctx_t));
+	xfree_init();
+
+	pthread_mutex_lock(&reserve_lock);
+	if(!ctx_free_head) {
+		void* slab = mmap(NULL, XFREE_GROW_SLAB_SZ, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if(slab != MAP_FAILED) {
+			size_t cnt = XFREE_GROW_SLAB_SZ / sizeof(xfree_ctx_t);
+			xfree_ctx_t* arr = (xfree_ctx_t*) slab;
+			for(size_t i = cnt; i > 0; i--) {
+				arr[i - 1].next_free = ctx_free_head;
+				ctx_free_head = &arr[i - 1];
+			}
+		}
+	}
+	xfree_ctx_t* ctx = ctx_free_head;
+	if(ctx)
+		ctx_free_head = ctx->next_free;
+	pthread_mutex_unlock(&reserve_lock);
+
 	if(!ctx)
 		return NULL;
 
 	ctx->qhead = NULL;
 	ctx->node_free = NULL;
+	ctx->node_free_cnt = 0;
+	ctx->seg_head = NULL;
+	ctx->next_free = NULL;
 	pthread_mutex_init(&ctx->qlock, NULL);
 	atomic_store(&ctx->pending, 0);
 	atomic_store(&ctx->state, XFREE_STATE_ALIVE);
@@ -93,8 +157,15 @@ void xfree_segment_register(void* base, size_t sz, xfree_ctx_t* owner) {
 	if(!base || !sz || !owner)
 		return;
 
-	xfree_seg_t* seg = (xfree_seg_t*) malloc(sizeof(xfree_seg_t));
+	pthread_mutex_lock(&reg_lock);
+	if(atomic_load(&owner->state) != XFREE_STATE_ALIVE) {
+		pthread_mutex_unlock(&reg_lock);
+		return;
+	}
+
+	xfree_seg_t* seg = xfree_seg_alloc_locked();
 	if(!seg) {
+		pthread_mutex_unlock(&reg_lock);
 		fprintf(stderr, "xfree: segment registry allocation failed\n");
 		exit(-1);
 	}
@@ -102,9 +173,15 @@ void xfree_segment_register(void* base, size_t sz, xfree_ctx_t* owner) {
 	seg->sz = sz;
 	seg->owner = owner;
 	cdsl_rbtreeNodeInit(&seg->node, (trkey_t) base);
-
-	pthread_mutex_lock(&reg_lock);
 	cdsl_rbtreeInsert(&reg_root, &seg->node, FALSE);
+
+	/* link onto owner's segment list for O(K) retirement */
+	seg->owner_prev = NULL;
+	seg->owner_next = owner->seg_head;
+	if(owner->seg_head)
+		owner->seg_head->owner_prev = seg;
+	owner->seg_head = seg;
+
 	pthread_mutex_unlock(&reg_lock);
 }
 
@@ -114,8 +191,16 @@ void xfree_segment_unregister(void* base) {
 
 	pthread_mutex_lock(&reg_lock);
 	rbtreeNode_t* deleted = cdsl_rbtreeDelete(&reg_root, (trkey_t) base);
-	if(deleted)
-		free(container_of(deleted, xfree_seg_t, node));
+	if(deleted) {
+		xfree_seg_t* seg = container_of(deleted, xfree_seg_t, node);
+		if(seg->owner_prev)
+			seg->owner_prev->owner_next = seg->owner_next;
+		else if(seg->owner && seg->owner->seg_head == seg)
+			seg->owner->seg_head = seg->owner_next;
+		if(seg->owner_next)
+			seg->owner_next->owner_prev = seg->owner_prev;
+		xfree_seg_free_locked(seg);
+	}
 	pthread_mutex_unlock(&reg_lock);
 }
 
@@ -137,11 +222,10 @@ static xfree_seg_t* xfree_registry_lookup(void* addr) {
 	return NULL;
 }
 
-/* caller must hold reg_lock; returns NULL when the reserve is exhausted */
-static xfree_node_t* xfree_node_alloc(xfree_ctx_t* ctx) {
+/* caller must hold reg_lock and ctx->qlock; returns NULL when reserve is exhausted */
+static xfree_node_t* xfree_node_alloc_locked(xfree_ctx_t* ctx) {
 	xfree_node_t* node = NULL;
 
-	pthread_mutex_lock(&ctx->qlock);
 	if(!ctx->node_free) {
 		/* replenish from the global reserve (rare, batched) */
 		int cnt = 0;
@@ -151,6 +235,7 @@ static xfree_node_t* xfree_node_alloc(xfree_ctx_t* ctx) {
 			reserve_head = node->next;
 			node->next = ctx->node_free;
 			ctx->node_free = node;
+			ctx->node_free_cnt++;
 			cnt++;
 		}
 		pthread_mutex_unlock(&reserve_lock);
@@ -158,9 +243,10 @@ static xfree_node_t* xfree_node_alloc(xfree_ctx_t* ctx) {
 	if(ctx->node_free) {
 		node = ctx->node_free;
 		ctx->node_free = node->next;
+		ctx->node_free_cnt--;
+		return node;
 	}
-	pthread_mutex_unlock(&ctx->qlock);
-	return node;
+	return NULL;
 }
 
 void xfree_free_foreign(void* chunk) {
@@ -172,27 +258,28 @@ void xfree_free_foreign(void* chunk) {
 	xfree_seg_t* seg = xfree_registry_lookup(chunk);
 	if(seg && atomic_load(&seg->owner->state) == XFREE_STATE_ALIVE) {
 		xfree_ctx_t* owner = seg->owner;
-		xfree_node_t* node = xfree_node_alloc(owner);
+		/*
+		 * Allocate a handoff node and push onto owner->qhead under a single
+		 * qlock acquisition (lock order: reg_lock > qlock > reserve_lock).
+		 */
+		pthread_mutex_lock(&owner->qlock);
+		xfree_node_t* node = xfree_node_alloc_locked(owner);
 		if(node) {
 			node->chunk = chunk;
-			/*
-			 * the push must be serialized with the owner's drain (which
-			 * swaps qhead under qlock) - lock order registry > qlock
-			 */
-			pthread_mutex_lock(&owner->qlock);
 			node->next = owner->qhead;
 			owner->qhead = node;
 			atomic_store(&owner->pending, 1);
-			pthread_mutex_unlock(&owner->qlock);
-		} else {
+		}
+		pthread_mutex_unlock(&owner->qlock);
+
+		if(!node) {
 			/*
 			 * Reserve exhausted: cannot queue the chunk. Dropping it does not
 			 * corrupt anything - the memory stays owned by the (alive) owner
 			 * segment and is reclaimed when that thread exits.
 			 */
-			static int warned = 0;
-			if(!warned) {
-				warned = 1;
+			static atomic_int warned = 0;
+			if(!atomic_exchange(&warned, 1)) {
 				fprintf(stderr, "xfree: handoff node reserve exhausted, foreign chunk dropped\n");
 			}
 		}
@@ -218,31 +305,45 @@ void xfree_drain(xfree_ctx_t* ctx, void (*free_fn)(void* chunk)) {
 	pthread_mutex_lock(&ctx->qlock);
 	local = ctx->qhead;
 	ctx->qhead = NULL;
-	atomic_store(&ctx->pending, local ? 1 : 0);
+	atomic_store(&ctx->pending, 0);
 	pthread_mutex_unlock(&ctx->qlock);
 
-	while(local) {
+	if(!local)
+		return;
+
+	/* invoke free_fn for every drained chunk with no locks held */
+	for(xfree_node_t* cur = local; cur; cur = cur->next) {
+		void* chunk = cur->chunk;
+		cur->chunk = NULL;
+		free_fn(chunk);
+	}
+
+	/*
+	 * Recycle drained nodes in one lock acquisition: keep up to
+	 * XFREE_NODE_CACHE_MAX in ctx->node_free, and return any excess back
+	 * to the global reserve so no single thread can hoard reserve_pool[].
+	 */
+	xfree_node_t* excess = NULL;
+	pthread_mutex_lock(&ctx->qlock);
+	while(local && ctx->node_free_cnt < XFREE_NODE_CACHE_MAX) {
 		xfree_node_t* next = local->next;
-		void* chunk = local->chunk;
-		/* return the node to the owner's free list */
-		pthread_mutex_lock(&ctx->qlock);
 		local->next = ctx->node_free;
 		ctx->node_free = local;
-		pthread_mutex_unlock(&ctx->qlock);
-
-		free_fn(chunk);
+		ctx->node_free_cnt++;
 		local = next;
 	}
-}
+	excess = local;
+	pthread_mutex_unlock(&ctx->qlock);
 
-static DECLARE_TRAVERSE_CALLBACK(xfree_collect_owner_keys) {
-	xfree_key_buf_t* buf = (xfree_key_buf_t*) arg;
-	xfree_seg_t* seg = container_of(node, xfree_seg_t, node);
-	if(seg->owner == buf->owner && buf->count < buf->max) {
-		buf->keys[buf->count] = seg->node.key;
-		buf->count++;
+	if(excess) {
+		xfree_node_t* tail = excess;
+		while(tail->next)
+			tail = tail->next;
+		pthread_mutex_lock(&reserve_lock);
+		tail->next = reserve_head;
+		reserve_head = excess;
+		pthread_mutex_unlock(&reserve_lock);
 	}
-	return TRAVERSE_OK;
 }
 
 void xfree_ctx_retire(xfree_ctx_t* ctx) {
@@ -251,50 +352,21 @@ void xfree_ctx_retire(xfree_ctx_t* ctx) {
 
 	/*
 	 * Registry critical section: mark DYING and drop every segment owned by
-	 * the context. After this point no foreign free can find the owner, and
-	 * any foreign free that completed earlier has already pushed its node.
+	 * this context in O(K) via ctx->seg_head. After this point no foreign
+	 * free can find the owner, and any foreign free that completed earlier
+	 * has already pushed its node.
 	 */
 	pthread_mutex_lock(&reg_lock);
-
 	atomic_store(&ctx->state, XFREE_STATE_DYING);
 
-	/* collect the keys of all segments owned by ctx (grow buffer if needed) */
-	xfree_key_buf_t buf;
-	memset(&buf, 0, sizeof(buf));
-	buf.owner = ctx;
-	buf.max = XFREE_RETIRE_KEY_INIT;
-	buf.keys = (trkey_t*) malloc(sizeof(trkey_t) * (size_t) buf.max);
-	if(!buf.keys) {
-		fprintf(stderr, "xfree: retire key buffer allocation failed\n");
-		exit(-1);
+	xfree_seg_t* seg = ctx->seg_head;
+	ctx->seg_head = NULL;
+	while(seg) {
+		xfree_seg_t* next = seg->owner_next;
+		cdsl_rbtreeDelete(&reg_root, seg->node.key);
+		xfree_seg_free_locked(seg);
+		seg = next;
 	}
-
-	int redo = 1;
-	while(redo) {
-		buf.count = 0;
-		cdsl_rbtreeTraverse(&reg_root, xfree_collect_owner_keys, ORDER_INC, &buf);
-		if(buf.count < buf.max) {
-			redo = 0;
-		} else {
-			int nmax = buf.max * 2;
-			trkey_t* nkeys = (trkey_t*) realloc(buf.keys, sizeof(trkey_t) * (size_t) nmax);
-			if(!nkeys) {
-				fprintf(stderr, "xfree: retire key buffer growth failed\n");
-				exit(-1);
-			}
-			buf.keys = nkeys;
-			buf.max = nmax;
-		}
-	}
-
-	/* delete the collected segments and release their registry records */
-	for(int i = 0; i < buf.count; i++) {
-		rbtreeNode_t* deleted = cdsl_rbtreeDelete(&reg_root, buf.keys[i]);
-		if(deleted)
-			free(container_of(deleted, xfree_seg_t, node));
-	}
-	free(buf.keys);
-
 	pthread_mutex_unlock(&reg_lock);
 
 	/* reclaim nodes pushed by foreign frees before DYING became visible */
@@ -303,8 +375,10 @@ void xfree_ctx_retire(xfree_ctx_t* ctx) {
 	ctx->qhead = NULL;
 	while(cur) {
 		xfree_node_t* next = cur->next;
+		cur->chunk = NULL;
 		cur->next = ctx->node_free;
 		ctx->node_free = cur;
+		ctx->node_free_cnt++;
 		cur = next;
 	}
 	atomic_store(&ctx->pending, 0);
@@ -315,21 +389,27 @@ void xfree_ctx_destroy(xfree_ctx_t* ctx) {
 	if(!ctx)
 		return;
 
-	/* return all nodes to the global reserve */
+	/* return all nodes and the context record to the global pools */
 	pthread_mutex_lock(&ctx->qlock);
 	xfree_node_t* cur = ctx->node_free;
 	ctx->node_free = NULL;
+	ctx->node_free_cnt = 0;
 	pthread_mutex_unlock(&ctx->qlock);
 
-	pthread_mutex_lock(&reserve_lock);
-	while(cur) {
-		xfree_node_t* next = cur->next;
-		cur->next = reserve_head;
-		reserve_head = cur;
-		cur = next;
+	xfree_node_t* tail = cur;
+	if(tail) {
+		while(tail->next)
+			tail = tail->next;
 	}
-	pthread_mutex_unlock(&reserve_lock);
 
 	pthread_mutex_destroy(&ctx->qlock);
-	free(ctx);
+
+	pthread_mutex_lock(&reserve_lock);
+	if(cur) {
+		tail->next = reserve_head;
+		reserve_head = cur;
+	}
+	ctx->next_free = ctx_free_head;
+	ctx_free_head = ctx;
+	pthread_mutex_unlock(&reserve_lock);
 }

@@ -173,7 +173,8 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_cover_class_cb) {
 	return TRAVERSE_OK;
 }
 
-static const char* dbg_verify_where = "?";
+static __thread const char* dbg_verify_where = "?";
+static __thread int dbg_verify_tree_errs = 0;
 
 /*
  * check that every node of a class tree has a parent pointer consistent
@@ -187,9 +188,11 @@ static void dbg_check_tree_rc(quantumNode_t* q, quantumNode_t* expected_parent) 
 		printf("VERIFY[%s]: node %lx (class %u) parent=%lx expected=%lx\n",
 			dbg_verify_where, (size_t) q, (unsigned) q->quantum,
 			(size_t) q->parent, (size_t) expected_parent);
+		dbg_verify_tree_errs++;
 	} else if(q->parent && q->parent->left != q && q->parent->right != q) {
 		printf("VERIFY[%s]: node %lx (class %u) parent %lx does not link back\n",
 			dbg_verify_where, (size_t) q, (unsigned) q->quantum, (size_t) q->parent);
+		dbg_verify_tree_errs++;
 	}
 	dbg_check_tree_rc(q->left, q);
 	dbg_check_tree_rc(q->right, q);
@@ -252,11 +255,24 @@ static int dbg_check_parent_chain(quantumNode_t* qnode, const char* where) {
  * prints diagnostics and returns non-zero on any inconsistency.
  */
 int quantum_debug_verify(quantumRoot_t* root, const char* where) {
-	static int enabled = -1;
+	static __thread int enabled = -1;
 	if(enabled < 0)
 		enabled = getenv("QUANTUM_VERIFY") ? 1 : 0;
 	if(!enabled || !root)
 		return 0;
+
+	/*
+	 * Allocate the two sort scratch arrays via mmap instead of placing 64 KB
+	 * on the thread stack (safe on small custom pthread stacks and avoids
+	 * re-entering libc malloc).
+	 */
+	size_t scratch_sz = sizeof(quantumNode_t*) * (size_t) DBG_MAX_NODES * 2;
+	quantumNode_t** scratch = (quantumNode_t**) mmap(NULL, scratch_sz,
+			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if(scratch == MAP_FAILED)
+		return 0;
+	quantumNode_t** rb_sorted = scratch;
+	quantumNode_t** cl_sorted = scratch + DBG_MAX_NODES;
 
 	/* collect from addr_rbroot in in-order (traversal order matters) */
 	dbg_n = 0;
@@ -271,7 +287,6 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 		}
 	}
 
-	quantumNode_t* rb_sorted[DBG_MAX_NODES];
 	memcpy(rb_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) rb_n);
 	qsort(rb_sorted, (size_t) rb_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
 
@@ -279,19 +294,19 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 	dbg_n = 0;
 	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_collect_class_cb, ORDER_INC, root);
 	int cl_n = dbg_n;
-	quantumNode_t* cl_sorted[DBG_MAX_NODES];
 	memcpy(cl_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) cl_n);
 	qsort(cl_sorted, (size_t) cl_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
 
-	int ok = 1;
+	int errs = 0;
 	dbg_verify_where = where;
+	dbg_verify_tree_errs = 0;
 	if(!order_ok) {
 		printf("VERIFY[%s]: addr_rbroot in-order NOT strictly ascending - rbtree corrupted or duplicate keys\n", where);
-		ok = 0;
+		errs++;
 	}
 	if(rb_n != cl_n) {
 		printf("VERIFY[%s]: slab count mismatch: addr_rbroot=%d class-trees=%d\n", where, rb_n, cl_n);
-		ok = 0;
+		errs++;
 	}
 	int i = 0, j = 0;
 	while(i < rb_n && j < cl_n) {
@@ -301,30 +316,32 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 			printf("VERIFY[%s]: slab %lx (class %u) in addr_rbroot but MISSING from class tree (free %u/%u)\n",
 				where, (size_t) rb_sorted[i], (unsigned) rb_sorted[i]->quantum,
 				rb_sorted[i]->free_cnt, rb_sorted[i]->qcnt);
-			ok = 0; i++;
+			errs++; i++;
 		} else {
 			printf("VERIFY[%s]: slab %lx (class %u) in class tree but MISSING from addr_rbroot (free %u/%u)\n",
 				where, (size_t) cl_sorted[j], (unsigned) cl_sorted[j]->quantum,
 				cl_sorted[j]->free_cnt, cl_sorted[j]->qcnt);
 			dbg_check_parent_chain(cl_sorted[j], where);
-			ok = 0; j++;
+			errs++; j++;
 		}
 	}
 	for(; i < rb_n; i++) {
 		printf("VERIFY[%s]: addr_rbroot-only tail slab %lx\n", where, (size_t) rb_sorted[i]);
-		ok = 0;
+		errs++;
 	}
 	for(; j < cl_n; j++) {
 		printf("VERIFY[%s]: class-tree-only tail slab %lx\n", where, (size_t) cl_sorted[j]);
-		ok = 0;
+		errs++;
 	}
 	/* parent-pointer consistency of every class tree */
 	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_check_class_cb, ORDER_INC, root);
-	if(!ok) {
+	errs += dbg_verify_tree_errs;
+	if(errs) {
 		printf("VERIFY[%s]: thread %lx\n", where, (size_t) pthread_self());
 		quantum_print(root);
 	}
-	return ok;
+	munmap(scratch, scratch_sz);
+	return errs;
 }
 
 

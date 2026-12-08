@@ -16,9 +16,14 @@
  *      owner's queue; the owner drains the queue on its next yam_* call and
  *      returns the chunks to its own allocator.
  *
- *  If the owner thread has already exited (all of its segments have been
- *  munmap'ed by then), the foreign free is dropped - the memory was already
- *  returned to the OS, so nothing leaks and nothing is corrupted.
+ *  Thread-exit semantics:
+ *  On thread exit, yam_destroy() unregisters the thread's segments and
+ *  immediately munmaps them. Therefore:
+ *   - Chunks allocated by a thread must not be accessed after that thread
+ *     exits.
+ *   - Post-exit frees of an exited thread's chunks are dropped safely only
+ *     if the OS has not subsequently remapped the same virtual address range
+ *     for another thread (VA-reuse / ABA limitation of munmap-on-exit).
  *
  *  Created on: Dec 7, 2026
  *      Author: fritzprix
@@ -36,9 +41,11 @@ extern "C" {
 #endif
 
 /* number of handoff nodes pulled from the global reserve in one batch */
-#define XFREE_NODE_BATCH	((int) 64)
+#define XFREE_NODE_BATCH		((int) 64)
+/* per-thread free-list cap: excess nodes are returned to the global reserve */
+#define XFREE_NODE_CACHE_MAX	((int) (2 * XFREE_NODE_BATCH))
 /* total number of handoff nodes shared by all threads */
-#define XFREE_RESERVE_MAX	((int) (64 * 1024))
+#define XFREE_RESERVE_MAX		((int) (64 * 1024))
 
 typedef enum {
 	XFREE_STATE_ALIVE = 0,
@@ -50,6 +57,8 @@ typedef struct xfree_node {
 	void*				chunk;
 } xfree_node_t;
 
+struct xfree_seg;
+
 /*
  * Per-thread handoff context. Allocated at thread bootstrap
  * (xfree_ctx_create) and released at thread exit (xfree_ctx_destroy).
@@ -57,12 +66,15 @@ typedef struct xfree_node {
 typedef struct xfree_ctx {
 	xfree_node_t*		qhead;			/* handoff queue head (guarded by qlock) */
 	xfree_node_t*		node_free;		/* free node list (guarded by qlock) */
-	pthread_mutex_t		qlock;			/* guards qhead / node_free */
+	int					node_free_cnt;	/* count of nodes in node_free (guarded by qlock) */
+	pthread_mutex_t		qlock;			/* guards qhead / node_free / node_free_cnt */
 	atomic_int			pending;		/* fast hint: queue may hold chunks */
 	atomic_int			state;			/* ALIVE / DYING (under registry lock) */
+	struct xfree_seg*	seg_head;		/* segments owned by this ctx (guarded by reg_lock) */
+	struct xfree_ctx*	next_free;		/* freelist link when pooled (guarded by reserve_lock) */
 } xfree_ctx_t;
 
-/* initialize the global segment registry + node reserve (idempotent) */
+/* initialize the global segment registry + node reserve (thread-safe, idempotent) */
 extern void xfree_init(void);
 
 /* thread bootstrap: create a handoff context for the calling thread */

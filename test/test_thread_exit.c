@@ -2,9 +2,13 @@
  * test_thread_exit.c — owner-exit scenarios around issue #9.
  *
  * Case 1: thread A allocates chunks and exits WITHOUT freeing them.
- *         Another thread frees A's chunks afterwards: A's segments were
- *         munmap'ed at exit, the registry no longer knows the addresses,
- *         so the frees must be dropped safely (no crash, no corruption).
+ *         Another thread frees A's chunks afterwards (before any new segment
+ *         mmap reuses A's unmapped VA range): A's segments were munmap'ed at
+ *         exit, the registry no longer knows the addresses, so the frees are
+ *         dropped safely (no crash, no corruption).
+ *         Note: post-exit frees are only safe while the OS has not remapped
+ *         the same VA range for another live thread (ABA caveat of
+ *         munmap-on-exit).
  *
  * Case 2: thread A allocates and then goes idle (no allocator calls).
  *         Thread B frees A's chunks (handoff queue fills up), then A exits:
