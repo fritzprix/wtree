@@ -44,7 +44,7 @@ extern "C" {
 #define XFREE_NODE_BATCH		((int) 64)
 /* per-thread free-list cap: excess nodes are returned to the global reserve */
 #define XFREE_NODE_CACHE_MAX	((int) (2 * XFREE_NODE_BATCH))
-/* total number of handoff nodes shared by all threads */
+/* initial number of statically pooled handoff nodes (grows via mmap on demand) */
 #define XFREE_RESERVE_MAX		((int) (64 * 1024))
 
 typedef enum {
@@ -95,7 +95,7 @@ extern void xfree_ctx_destroy(xfree_ctx_t* ctx);
 
 /* segment map/unmap hooks (called from yamalloc's segment mapper/unmapper) */
 extern void xfree_segment_register(void* base, size_t sz, xfree_ctx_t* owner);
-extern void xfree_segment_unregister(void* base);
+extern void xfree_segment_unregister(void* base, size_t sz);
 
 /*
  * slow path of yam_free for chunks that do not belong to the calling thread:

@@ -8,7 +8,8 @@ set -e
 cd "$(dirname "$0")"
 
 CC=${CC:-gcc}
-CFLAGS="-std=gnu11 -O0 -g -Wall -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format-truncation -Iinclude -Idep/include -Idep/include/arch/x86_64 -I. -Isource"
+OPT=${OPT:--O0}
+CFLAGS="-std=gnu11 $OPT -g -Wall -Wno-unused-variable -Wno-unused-but-set-variable -Wno-format-truncation -Iinclude -Idep/include -Idep/include/arch/x86_64 -I. -Isource"
 LDFLAGS="-lpthread"
 
 LIB_SRCS="source/yamalloc.c source/wtree.c source/segment.c source/quantum.c source/bestfit.c source/bin.c source/xfree.c"

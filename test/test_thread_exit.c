@@ -30,8 +30,8 @@
 
 static void* g_ptrs[N_CHUNKS];
 static size_t g_sizes[N_CHUNKS];
-static volatile int g_a_ready = 0;
-static volatile int g_a_exit_gate = 0;
+static atomic_int g_a_ready = 0;
+static atomic_int g_a_exit_gate = 0;
 
 static void* alloc_then_exit(void* arg) {
 	(void) arg;
@@ -41,22 +41,22 @@ static void* alloc_then_exit(void* arg) {
 		if(!g_ptrs[i]) { printf("FAIL: A alloc\n"); exit(2); }
 		memset(g_ptrs[i], (int)(i & 0xff), g_sizes[i]);
 	}
-	g_a_ready = 1;
+	atomic_store(&g_a_ready, 1);
 	/* case 2 gate: wait until B is done freeing, then exit with the queue
 	 * possibly full of handed-off chunks */
-	while(!g_a_exit_gate) usleep(100);
+	while(!atomic_load(&g_a_exit_gate)) usleep(100);
 	printf("A exiting while holding %d chunks\n", N_CHUNKS);
 	return NULL;   /* chunks are NOT freed here on purpose */
 }
 
 static void* foreign_freer(void* arg) {
 	(void) arg;
-	while(!g_a_ready) usleep(100);
+	while(!atomic_load(&g_a_ready)) usleep(100);
 	/* free half of A's chunks while A is idle (handoff path) */
 	for(int i = 0; i < N_CHUNKS / 2; i++)
 		yam_free(g_ptrs[i]);
 	printf("B freed first half of A's chunks\n");
-	g_a_exit_gate = 1;     /* let A exit now */
+	atomic_store(&g_a_exit_gate, 1);     /* let A exit now */
 	return NULL;
 }
 

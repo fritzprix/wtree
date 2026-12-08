@@ -121,7 +121,7 @@ BOOL segment_is_from_cache(segmentRoot_t* root, trkey_t cache_id, void* addr) {
 	if(!best) return FALSE;
 
 	size_t base = (size_t) best->addr_node.key;
-	return ((size_t) addr >= base) && ((size_t) addr < base + best->cache_node.base_size);
+	return ((size_t) addr >= base) && ((size_t) addr < (size_t) best->cache_node.top);
 }
 
 

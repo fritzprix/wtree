@@ -43,7 +43,8 @@ typedef struct {
 static reg_entry_t	 g_chunks[MAX_CHUNKS];
 static int			 g_chunk_cnt = 0;               /* guarded by g_reg_lock */
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
-static volatile int	 g_stop = 0;
+static atomic_int	 g_stop = 0;
+static atomic_int	 g_live_bootstrapped = 0;
 static atomic_int	 g_owners_done = 0;
 static atomic_int	 g_foreign_done = 0;
 static atomic_int	 g_free_count = 0;
@@ -95,7 +96,7 @@ static void* owner_thread(void* arg) {
 	unsigned rng = 0x1234567u + (unsigned) tid * 97u;
 	int is_early = (tid == EARLY_EXIT_OWNER);
 
-	for(int round = 0; round < 3 && !(is_early && g_stop); round++) {
+	for(int round = 0; round < 3 && !(is_early && atomic_load(&g_stop)); round++) {
 		void** smalls = (void**) malloc(sizeof(void*) * BATCH_SMALL);
 		void** larges = (void**) malloc(sizeof(void*) * BATCH_LARGE);
 		size_t* ssz = (size_t*) malloc(sizeof(size_t) * BATCH_SMALL);
@@ -120,8 +121,11 @@ static void* owner_thread(void* arg) {
 			publish(larges[i], sz, tid, ps);
 		}
 
+		if(!is_early && round == 0)
+			atomic_fetch_add(&g_live_bootstrapped, 1);
+
 		/* churn own allocations: this drains the foreign handoff queue */
-		for(int it = 0; it < 3000 && !g_stop; it++) {
+		for(int it = 0; it < 3000 && !atomic_load(&g_stop); it++) {
 			void* c1 = yam_malloc((size_t)(1 + rand_r(&rng) % 64));
 			void* c2 = yam_malloc((size_t)(64 + rand_r(&rng) % 4096));
 			if(c1) { memset(c1, (int)(it & 0xff), 1); yam_free(c1); }
@@ -133,18 +137,14 @@ static void* owner_thread(void* arg) {
 
 	if(is_early) {
 		/*
-		 * exit while still holding all published chunks: foreign threads
-		 * will free them during and after this thread's exit. Mark them
-		 * orphaned so the verification phase skips them (their memory is
-		 * reclaimed by the exit-time munmap, by design).
+		 * Wait until all live owners have bootstrapped their initial segments
+		 * so their bootstrap mmaps cannot reuse this thread's VA range after
+		 * munmap-on-exit. Leave un-freed chunks at freed == 0 so foreign
+		 * threads continue claiming and freeing them AFTER this thread exits
+		 * (exercising the post-exit safe-drop path under concurrency).
 		 */
-		pthread_mutex_lock(&g_reg_lock);
-		for(int i = 0; i < g_chunk_cnt; i++) {
-			int expect = 0;
-			if(g_chunks[i].owner == tid)
-				atomic_compare_exchange_strong(&g_chunks[i].freed, &expect, 2);
-		}
-		pthread_mutex_unlock(&g_reg_lock);
+		while(atomic_load(&g_live_bootstrapped) < (N_OWNERS - 1))
+			usleep(100);
 		printf("early-exit owner %d finished (chunks left allocated, thread gone)\n", tid);
 		return NULL;
 	}
@@ -176,9 +176,9 @@ static void* owner_thread(void* arg) {
 }
 
 static void* foreign_thread(void* arg) {
-	(void) arg;
-	unsigned rng = 987654321u;
-	while(!g_stop) {
+	int fid = *(int*) arg;
+	unsigned rng = 987654321u + (unsigned) fid * 2654435761u;
+	while(!atomic_load(&g_stop)) {
 		int n;
 		pthread_mutex_lock(&g_reg_lock);
 		n = g_chunk_cnt;
@@ -203,12 +203,15 @@ static void* foreign_thread(void* arg) {
 
 int main(void) {
 	int owners[N_OWNERS];
+	int foreign_ids[N_FOREIGN];
 	pthread_t otid[N_OWNERS], ftid[N_FOREIGN], early_tid;
 
 	long rss0 = read_vmrss_kb();
 
-	for(int i = 0; i < N_FOREIGN; i++)
-		pthread_create(&ftid[i], NULL, foreign_thread, NULL);
+	for(int i = 0; i < N_FOREIGN; i++) {
+		foreign_ids[i] = i;
+		pthread_create(&ftid[i], NULL, foreign_thread, &foreign_ids[i]);
+	}
 
 	owners[EARLY_EXIT_OWNER] = EARLY_EXIT_OWNER;
 	pthread_create(&early_tid, NULL, owner_thread, &owners[EARLY_EXIT_OWNER]);
@@ -226,7 +229,7 @@ int main(void) {
 	usleep(400 * 1000);
 
 	/* stop foreign threads, then let owners verify + finish */
-	g_stop = 1;
+	atomic_store(&g_stop, 1);
 	for(int i = 0; i < N_FOREIGN; i++)
 		pthread_join(ftid[i], NULL);
 	while(atomic_load(&g_foreign_done) < N_FOREIGN)

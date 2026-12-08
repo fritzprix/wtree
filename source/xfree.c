@@ -185,13 +185,32 @@ void xfree_segment_register(void* base, size_t sz, xfree_ctx_t* owner) {
 	pthread_mutex_unlock(&reg_lock);
 }
 
-void xfree_segment_unregister(void* base) {
-	if(!base)
+void xfree_segment_unregister(void* base, size_t sz) {
+	if(!base || !sz)
 		return;
 
+	size_t lo = (size_t) base;
+	size_t hi = lo + sz;
+
 	pthread_mutex_lock(&reg_lock);
-	rbtreeNode_t* deleted = cdsl_rbtreeDelete(&reg_root, (trkey_t) base);
-	if(deleted) {
+	for(;;) {
+		/* find the leftmost segment in reg_root with key >= lo */
+		rbtreeNode_t* cur = cdsl_rbtreeTop(&reg_root);
+		xfree_seg_t* match = NULL;
+		while(cur) {
+			if((size_t) cur->key >= lo) {
+				match = container_of(cur, xfree_seg_t, node);
+				cur = cdsl_rbtreeGoLeft(cur);
+			} else {
+				cur = cdsl_rbtreeGoRight(cur);
+			}
+		}
+		if(!match || (size_t) match->base >= hi)
+			break;
+
+		rbtreeNode_t* deleted = cdsl_rbtreeDelete(&reg_root, match->node.key);
+		if(!deleted)
+			break;
 		xfree_seg_t* seg = container_of(deleted, xfree_seg_t, node);
 		if(seg->owner_prev)
 			seg->owner_prev->owner_next = seg->owner_next;
@@ -222,7 +241,7 @@ static xfree_seg_t* xfree_registry_lookup(void* addr) {
 	return NULL;
 }
 
-/* caller must hold reg_lock and ctx->qlock; returns NULL when reserve is exhausted */
+/* caller must hold reg_lock and ctx->qlock; grows reserve via mmap when empty */
 static xfree_node_t* xfree_node_alloc_locked(xfree_ctx_t* ctx) {
 	xfree_node_t* node = NULL;
 
@@ -230,6 +249,19 @@ static xfree_node_t* xfree_node_alloc_locked(xfree_ctx_t* ctx) {
 		/* replenish from the global reserve (rare, batched) */
 		int cnt = 0;
 		pthread_mutex_lock(&reserve_lock);
+		if(!reserve_head) {
+			void* slab = mmap(NULL, XFREE_GROW_SLAB_SZ, PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if(slab != MAP_FAILED) {
+				size_t slab_cnt = XFREE_GROW_SLAB_SZ / sizeof(xfree_node_t);
+				xfree_node_t* arr = (xfree_node_t*) slab;
+				for(size_t i = slab_cnt; i > 0; i--) {
+					arr[i - 1].chunk = NULL;
+					arr[i - 1].next = reserve_head;
+					reserve_head = &arr[i - 1];
+				}
+			}
+		}
 		while(reserve_head && cnt < XFREE_NODE_BATCH) {
 			node = reserve_head;
 			reserve_head = node->next;

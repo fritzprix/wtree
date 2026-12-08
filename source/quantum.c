@@ -124,13 +124,13 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_collect_addr_cb) {
 	return TRAVERSE_OK;
 }
 
-static void dbg_collect_class_rc(quantumNode_t* q) {
-	if(!q)
+static void dbg_collect_class_rc(quantumNode_t* q, int depth) {
+	if(!q || depth >= DBG_MAX_NODES || dbg_n >= DBG_MAX_NODES)
 		return;
-	dbg_collect_class_rc(q->left);
+	dbg_collect_class_rc(q->left, depth + 1);
 	if(dbg_n < DBG_MAX_NODES)
 		dbg_arr[dbg_n++] = q;
-	dbg_collect_class_rc(q->right);
+	dbg_collect_class_rc(q->right, depth + 1);
 }
 
 static DECLARE_TRAVERSE_CALLBACK(dbg_collect_class_cb) {
@@ -139,7 +139,7 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_collect_class_cb) {
 	if(!node)
 		return TRAVERSE_BREAK;
 	quantum_t* qt = container_of(node, quantum_t, qtree_node);
-	dbg_collect_class_rc(qt->entry);
+	dbg_collect_class_rc(qt->entry, 0);
 	return TRAVERSE_OK;
 }
 
@@ -154,13 +154,13 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_cover_addr_cb) {
 	return TRAVERSE_OK;
 }
 
-static void dbg_cover_class_rc(quantumNode_t* q) {
-	if(!q)
+static void dbg_cover_class_rc(quantumNode_t* q, int depth) {
+	if(!q || depth >= DBG_MAX_NODES)
 		return;
 	if(dbg_cover_chunk >= (void*) q && dbg_cover_chunk < q->top)
 		dbg_covered_cl++;
-	dbg_cover_class_rc(q->left);
-	dbg_cover_class_rc(q->right);
+	dbg_cover_class_rc(q->left, depth + 1);
+	dbg_cover_class_rc(q->right, depth + 1);
 }
 
 static DECLARE_TRAVERSE_CALLBACK(dbg_cover_class_cb) {
@@ -169,7 +169,7 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_cover_class_cb) {
 	if(!node)
 		return TRAVERSE_BREAK;
 	quantum_t* qt = container_of(node, quantum_t, qtree_node);
-	dbg_cover_class_rc(qt->entry);
+	dbg_cover_class_rc(qt->entry, 0);
 	return TRAVERSE_OK;
 }
 
@@ -181,9 +181,15 @@ static __thread int dbg_verify_tree_errs = 0;
  * with the tree structure reachable from its root (root -> parent NULL,
  * every non-root node linked back by its parent).
  */
-static void dbg_check_tree_rc(quantumNode_t* q, quantumNode_t* expected_parent) {
+static void dbg_check_tree_rc(quantumNode_t* q, quantumNode_t* expected_parent, int depth) {
 	if(!q)
 		return;
+	if(depth >= DBG_MAX_NODES) {
+		printf("VERIFY[%s]: class tree depth limit exceeded at %lx (cycle?)\n",
+			dbg_verify_where, (size_t) q);
+		dbg_verify_tree_errs++;
+		return;
+	}
 	if(q->parent != expected_parent) {
 		printf("VERIFY[%s]: node %lx (class %u) parent=%lx expected=%lx\n",
 			dbg_verify_where, (size_t) q, (unsigned) q->quantum,
@@ -194,8 +200,8 @@ static void dbg_check_tree_rc(quantumNode_t* q, quantumNode_t* expected_parent) 
 			dbg_verify_where, (size_t) q, (unsigned) q->quantum, (size_t) q->parent);
 		dbg_verify_tree_errs++;
 	}
-	dbg_check_tree_rc(q->left, q);
-	dbg_check_tree_rc(q->right, q);
+	dbg_check_tree_rc(q->left, q, depth + 1);
+	dbg_check_tree_rc(q->right, q, depth + 1);
 }
 
 static DECLARE_TRAVERSE_CALLBACK(dbg_check_class_cb) {
@@ -204,23 +210,62 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_check_class_cb) {
 	if(!node)
 		return TRAVERSE_BREAK;
 	quantum_t* qt = container_of(node, quantum_t, qtree_node);
-	dbg_check_tree_rc(qt->entry, NULL);
+	dbg_check_tree_rc(qt->entry, NULL, 0);
 	return TRAVERSE_OK;
 }
 
-static int dbg_ptr_cmp(const void* pa, const void* pb) {
-	const quantumNode_t* a = *(quantumNode_t* const*) pa;
-	const quantumNode_t* b = *(quantumNode_t* const*) pb;
-	if((size_t) a < (size_t) b) return -1;
-	if((size_t) a > (size_t) b) return 1;
-	return 0;
+/*
+ * In-place heapsort of quantumNode_t* array (zero heap allocations, avoiding
+ * glibc qsort's internal malloc fallback and recursion under LD_PRELOAD).
+ */
+static void dbg_sort_ptrs(quantumNode_t** arr, int n) {
+	for(int start = n / 2 - 1; start >= 0; start--) {
+		int root = start;
+		while(2 * root + 1 < n) {
+			int child = 2 * root + 1;
+			if(child + 1 < n && (size_t) arr[child] < (size_t) arr[child + 1])
+				child++;
+			if((size_t) arr[root] < (size_t) arr[child]) {
+				quantumNode_t* tmp = arr[root];
+				arr[root] = arr[child];
+				arr[child] = tmp;
+				root = child;
+			} else {
+				break;
+			}
+		}
+	}
+	for(int end = n - 1; end > 0; end--) {
+		quantumNode_t* tmp = arr[end];
+		arr[end] = arr[0];
+		arr[0] = tmp;
+		int root = 0;
+		while(2 * root + 1 < end) {
+			int child = 2 * root + 1;
+			if(child + 1 < end && (size_t) arr[child] < (size_t) arr[child + 1])
+				child++;
+			if((size_t) arr[root] < (size_t) arr[child]) {
+				tmp = arr[root];
+				arr[root] = arr[child];
+				arr[child] = tmp;
+				root = child;
+			} else {
+				break;
+			}
+		}
+	}
+}
+
+static int dbg_env_enabled(const char* name) {
+	const char* v = getenv(name);
+	return (v && v[0] && v[0] != '0') ? 1 : 0;
 }
 
 /* trace toggle for structural mutations of the per-class trees */
 static __thread int dbg_trace_enabled = -1;
 static int dbg_trace_on(void) {
 	if(dbg_trace_enabled < 0)
-		dbg_trace_enabled = getenv("QUANTUM_TRACE") ? 1 : 0;
+		dbg_trace_enabled = dbg_env_enabled("QUANTUM_TRACE");
 	return dbg_trace_enabled;
 }
 #define DBG_TRACE(...) do { if(dbg_trace_on()) { fprintf(stderr, __VA_ARGS__); } } while(0)
@@ -257,7 +302,7 @@ static int dbg_check_parent_chain(quantumNode_t* qnode, const char* where) {
 int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 	static __thread int enabled = -1;
 	if(enabled < 0)
-		enabled = getenv("QUANTUM_VERIFY") ? 1 : 0;
+		enabled = dbg_env_enabled("QUANTUM_VERIFY");
 	if(!enabled || !root)
 		return 0;
 
@@ -288,14 +333,14 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 	}
 
 	memcpy(rb_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) rb_n);
-	qsort(rb_sorted, (size_t) rb_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
+	dbg_sort_ptrs(rb_sorted, rb_n);
 
 	/* collect from the per-class trees */
 	dbg_n = 0;
 	cdsl_rbtreeTraverse(&root->quantum_tree, dbg_collect_class_cb, ORDER_INC, root);
 	int cl_n = dbg_n;
 	memcpy(cl_sorted, dbg_arr, sizeof(quantumNode_t*) * (size_t) cl_n);
-	qsort(cl_sorted, (size_t) cl_n, sizeof(quantumNode_t*), dbg_ptr_cmp);
+	dbg_sort_ptrs(cl_sorted, cl_n);
 
 	int errs = 0;
 	dbg_verify_where = where;
@@ -428,7 +473,7 @@ int quantum_free_chunk(quantumRoot_t* root, void* chunk) {
 		qnode = container_of(cnode,quantumNode_t, addr_rbnode);
 		if((size_t) chunk < (size_t) qnode) {
 			cnode = cdsl_rbtreeGoLeft(cnode);
-		} else if((size_t) chunk > (size_t) qnode->top) {
+		} else if((size_t) chunk >= (size_t) qnode->top) {
 			cnode = cdsl_rbtreeGoRight(cnode);
 		} else {
 			/*
@@ -588,7 +633,7 @@ static void quantum_node_init(quantumNode_t* node, uint16_t qsz, ssize_t hsz, BO
 		return;
 	node->quantum = qsz;
 	node->parent = NULL;
-	node->qcnt = QUANTUM_COUNT_MAX - 1;
+	node->qcnt = QUANTUM_COUNT_MAX;
 	node->left = node->right = NULL;
 	node->top = (void*) (((size_t) node) + qsz * QUANTUM_COUNT_MAX);
 	cdsl_rbtreeNodeInit(&node->addr_rbnode, (trkey_t) node);

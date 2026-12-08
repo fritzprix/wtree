@@ -307,7 +307,7 @@ static DECLARE_ONFREE(segment_unmapper) {
 	// so that concurrent foreign frees can never hand off to a dead range
 	// (skipped during yam_destroy where xfree_ctx_retire already removed all segments)
 	if(pt_cache.xfree_ctx)
-		xfree_segment_unregister(addr);
+		xfree_segment_unregister(addr, sz);
 	return munmap(addr, sz);
 }
 
