@@ -39,13 +39,6 @@ typedef struct {
 	segment_t     segment_hdr;
 } segmentClr_t;
 
-typedef struct {
-	BOOL          found;
-	void*         addr;
-} contain_arg_t;
-
-
-static DECLARE_TRAVERSE_CALLBACK(segment_for_each_contains);
 static DECLARE_ONALLOCATE(segment_internal_mapper);
 static DECLARE_ONFREE(segment_internal_unmapper);
 static DECLARE_ONADDED(segment_internal_onadd);
@@ -103,11 +96,32 @@ BOOL segment_is_from_cache(segmentRoot_t* root, trkey_t cache_id, void* addr) {
 	if(!cache) return FALSE;
 
 	cache = container_of(cache, segmentCache_t, rbnode);
-	contain_arg_t arg;
-	arg.found = FALSE;
-	arg.addr = addr;
-	cdsl_rbtreeTraverseTarget(&cache->addr_rbroot, segment_for_each_contains, (trkey_t) addr, &arg);
-	return arg.found;
+
+	/*
+	 * predecessor descent in addr_rbroot: find the rightmost segment whose
+	 * base address (addr_node.key) is <= addr, then verify that addr falls
+	 * inside [base, base + base_size).
+	 *
+	 * NOTE: the original implementation used cdsl_rbtreeTraverseTarget with
+	 * the chunk address as the lookup key, which only invokes its callback
+	 * on an EXACT key match (the segment base address), misrouting interior
+	 * chunks. Direct predecessor descent on addr_rbroot is O(log N) with no
+	 * fixed segment-count cap.
+	 */
+	rbtreeNode_t* cur = cdsl_rbtreeTop(&cache->addr_rbroot);
+	segment_t* best = NULL;
+	while(cur) {
+		if(cur->key <= (trkey_t) addr) {
+			best = container_of(cur, segment_t, addr_node);
+			cur = cdsl_rbtreeGoRight(cur);
+		} else {
+			cur = cdsl_rbtreeGoLeft(cur);
+		}
+	}
+	if(!best) return FALSE;
+
+	size_t base = (size_t) best->addr_node.key;
+	return ((size_t) addr >= base) && ((size_t) addr < (size_t) best->cache_node.top);
 }
 
 
@@ -191,17 +205,6 @@ void segment_cleanup(segmentRoot_t* root) {
 	}
 }
 
-static DECLARE_TRAVERSE_CALLBACK(segment_for_each_contains) {
-	segment_t* seg_node = container_of(node, segment_t, addr_node);
-	contain_arg_t* targ = (contain_arg_t*) arg;
-	if((size_t) targ->addr > (size_t) seg_node->cache_node.top)
-		return TRAVERSE_OK;
-	if((size_t) targ->addr < (size_t) (seg_node->cache_node.top - seg_node->cache_node.base_size))
-		return TRAVERSE_OK;
-	targ->found = TRUE;
-	return TRAVERSE_BREAK;
-}
-
 static DECLARE_ONADDED(segment_internal_onadd) {
 	if(!ext_ctx || !node) return;
 
@@ -218,7 +221,9 @@ static DECLARE_ONREMOVED(segment_internal_onremoved) {
 
 	segment_t* segment = container_of(node, segment_t, cache_node);
 	segmentCache_t* segcache = (segmentCache_t*) ext_ctx;
-	cdsl_rbtreeDelete(&segcache->addr_rbroot, segment->addr_node.key);
+	if(segment->cache_node.base_size) {
+		cdsl_rbtreeDelete(&segcache->addr_rbroot, segment->addr_node.key);
+	}
 }
 
 static DECLARE_ONALLOCATE(segment_internal_mapper) {

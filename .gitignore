@@ -1,0 +1,4 @@
+# local build artifacts (build.sh)
+build/
+# local checkout of the cdsl dependency (fritzprix/cdsl), not vendored in git
+dep/

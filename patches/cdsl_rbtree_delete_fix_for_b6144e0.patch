@@ -1,0 +1,634 @@
+From a85f559d73af5fabfb7ec31fa77e293baf35e47f Mon Sep 17 00:00:00 2001
+From: fritzprix <fritzprix@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:44:25 +0900
+Subject: [PATCH 1/2] fix(rbtree): correct node loss and corruption in delete
+ paths
+
+cdsl_rbtreeDelete (and the Min/Max variants) corrupted the tree in
+several ways whenever the deleted node had one child, or when colors
+needed repair:
+
+1. delete_rc spliced the in-order successor/predecessor with
+   GET_PTR(sub_root_c)->left = up_from_rightmost_rc(GET_PTR(sub_root_c)->left, &sub_root_c, ctx)
+   as an assignment whose LHS base and RHS shared sub_root_c: the
+   up_from_* helper overwrites sub_root_c through &sub_root_c, and the
+   evaluation order of assignment operands is unspecified. Compilers
+   that evaluate the LHS first linked the shrunk subtree into the
+   deleted node N instead of into the splice predecessor P, silently
+   dropping that whole subtree. All four splices (delete_rc left/right,
+   delete_lm_rc, delete_rm_rc) now use explicit locals np/pp/nl/nr.
+
+2. The splice did not transfer the deleted node's color to P: deleting
+   a BLACK node whose predecessor/successor was RED lost a black height
+   on every path through the splice. P now inherits N's blackness when
+   N is black and P is red.
+
+3. delete_rc's leaf case raised the double-black (BB) alert
+   unconditionally; removing a RED leaf changes no black height. The
+   BB bit is now raised only for black leaves.
+
+4. delete_lm_rc/delete_rm_rc leaf cases never raised BB at all,
+   under-rebalancing when the min/max leaf was black. They now raise
+   it for black leaves, mirroring delete_rc.
+
+5. resolve_red_red repaints the grandparent RED in the
+   both-children-RED case without checking whether it is the root,
+   which could leave a RED root and violate the root-is-black
+   invariant that lookup, delete rebalancing and traversal rely on.
+   Insert and all three delete entry points now repaint the root
+   black after the recursive update, restoring the invariant.
+
+Verified with a randomized insert/delete fuzz that structurally
+validates the tree after every operation (in-order ascending, exact
+node set, lookup agreement, cycle check): all seeds pass after the
+fix; before the fix every seed failed on the first delete.
+---
+ source/cdsl_rbtree.c | 113 +++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 103 insertions(+), 10 deletions(-)
+
+diff --git a/source/cdsl_rbtree.c b/source/cdsl_rbtree.c
+index 82f4706..43a93f6 100644
+--- a/source/cdsl_rbtree.c
++++ b/source/cdsl_rbtree.c
+@@ -116,6 +116,17 @@ rbtreeNode_t* cdsl_rbtreeInsert(rbtreeRoot_t* rootp, rbtreeNode_t* item, BOOL is
+ 	rbtreeNode_t* replaced = NULL;
+ 	rootp->entry = insert_rc(rootp->entry, item, &color, &dir,
+ 			(is_set ? &replaced : NULL));
++	/*
++	 * resolve_red_red() repaints the grandparent RED in the
++	 * both-children-RED case; when that grandparent happened to be the
++	 * root the tree would end up with a RED root, breaking the
++	 * "root is always black" invariant relied upon by lookup, delete
++	 * rebalancing and traversal. Repainting the root BLACK shifts every
++	 * path's black-height by the same amount, so the tree stays
++	 * consistent.
++	 */
++	if (rootp->entry)
++		PAINT_BLACK(rootp->entry);
+ 	__dev_log("ROTATE_COUNT : %d\n",rot_count);
+ 	__dev_log("stack usage : %lu\n",stack_top - stack_bottom);
+ 	return replaced;
+@@ -167,6 +178,8 @@ rbtreeNode_t* cdsl_rbtreeDeleteReplace(rbtreeRoot_t* rootp, trkey_t key,	base_tr
+ 	rbtreeNode_t* del = NULL;
+ 	uint8_t ctx = 0;
+ 	rootp->entry = delete_rc(rootp->entry, key, &del, &ctx, replacer, arg);
++	if (rootp->entry)
++		PAINT_BLACK(rootp->entry);	/* root must stay black (see insert) */
+ 	return GET_PTR(del);
+ }
+ 
+@@ -182,6 +195,8 @@ rbtreeNode_t* cdsl_rbtreeDeleteMinReplace(rbtreeRoot_t* rootp, base_tree_replace
+ 	rbtreeNode_t* del = NULL;
+ 	uint8_t ctx = 0;
+ 	rootp->entry = delete_lm_rc(rootp->entry, &del, &ctx, replacer, arg);
++	if (rootp->entry)
++		PAINT_BLACK(rootp->entry);	/* root must stay black (see insert) */
+ 	return GET_PTR(del);
+ }
+ 
+@@ -197,6 +212,8 @@ rbtreeNode_t* cdsl_rbtreeDeleteMaxReplace(rbtreeRoot_t* rootp, base_tree_replace
+ 	rbtreeNode_t* del = NULL;
+ 	uint8_t ctx = 0;
+ 	rootp->entry = delete_rm_rc(rootp->entry, &del, &ctx, replacer, arg);
++	if (rootp->entry)
++		PAINT_BLACK(rootp->entry);	/* root must stay black (see insert) */
+ 	return GET_PTR(del);
+ }
+ 
+@@ -274,21 +291,67 @@ static rbtreeNode_t* delete_rc(rbtreeNode_t* sub_root_c, trkey_t key,	rbtreeNode
+ 		// otherwise, perform default hole handling
+ 	}
+ 	if (GET_PTR(sub_root_c)->left) {
+-		GET_PTR(sub_root_c)->left = up_from_rightmost_rc(GET_PTR(sub_root_c)->left, &sub_root_c, ctx);
+-		GET_PTR(sub_root_c)->right = GET_PTR(*rm)->right;
++		/*
++		 * N = sub_root_c is the node being deleted; P is its in-order
++		 * predecessor (rightmost node of N's left subtree). P replaces
++		 * N: P->left = N's left subtree with P unlinked from it,
++		 * P->right = N's right subtree.
++		 *
++		 * The original code wrote
++		 *     GET_PTR(sub_root_c)->left = up_from_rightmost_rc(
++		 *         GET_PTR(sub_root_c)->left, &sub_root_c, ctx);
++		 * while up_from_rightmost_rc() overwrites sub_root_c through its
++		 * second argument. The assignment target therefore depended on
++		 * the unspecified evaluation order of the assignment operands:
++		 * compilers that evaluate the left-hand side first linked the
++		 * shrunk left subtree into the deleted node N instead of into P
++		 * and silently dropped that whole subtree. Use explicit locals.
++		 */
++		rbtreeNode_t* np = sub_root_c;
++		rbtreeNode_t* pp = NULL;
++		rbtreeNode_t* nl = up_from_rightmost_rc(GET_PTR(np)->left, &pp, ctx);
++		if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED) {
++			/*
++			 * P inherits N's color: a red P moving into the slot of a
++			 * black N would lose one black height on every path.
++			 */
++			PAINT_BLACK(pp);
++		}
++		GET_PTR(pp)->left = nl;
++		GET_PTR(pp)->right = GET_PTR(np)->right;
++		sub_root_c = pp;
+ 		if (*ctx & (1 << CTX_BB)) {
+ 			sub_root_c = resolve_black_black(sub_root_c, CTX_LEFT, ctx);
+ 		}
+ 		return sub_root_c;
+ 	} else if (GET_PTR(sub_root_c)->right) {
+-		GET_PTR(sub_root_c)->right = up_from_leftmost_rc(GET_PTR(sub_root_c)->right, &sub_root_c, ctx);
+-		GET_PTR(sub_root_c)->left = GET_PTR(*rm)->left;
++		/*
++		 * mirrored case: P is the in-order successor (leftmost node of
++		 * N's right subtree) and replaces N. Same evaluation-order fix
++		 * and color inheritance as the left branch above.
++		 */
++		rbtreeNode_t* np = sub_root_c;
++		rbtreeNode_t* pp = NULL;
++		rbtreeNode_t* nr = up_from_leftmost_rc(GET_PTR(np)->right, &pp, ctx);
++		if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED) {
++			PAINT_BLACK(pp);
++		}
++		GET_PTR(pp)->right = nr;
++		GET_PTR(pp)->left = GET_PTR(np)->left;
++		sub_root_c = pp;
+ 		if (*ctx & (1 << CTX_BB)) {
+ 			sub_root_c = resolve_black_black(sub_root_c, CTX_RIGHT, ctx);
+ 		}
+ 		return sub_root_c;
+ 	} else {
+-		*ctx |= (1 << CTX_BB);
++		/*
++		 * leaf node: only a BLACK leaf creates a double-black situation.
++		 * Removing a RED leaf changes no black-height, so the BB alert
++		 * must not be raised for it - the original code raised it
++		 * unconditionally and over-rebalanced.
++		 */
++		if (GET_COLOR(sub_root_c) == BLACK)
++			*ctx |= (1 << CTX_BB);
+ 		return NULL;
+ 	}
+ }
+@@ -312,13 +375,30 @@ static rbtreeNode_t* delete_lm_rc(rbtreeNode_t* sub_root_c, rbtreeNode_t** rm, u
+ 			// otherwise, perform default hole handling
+ 		}
+ 		if (GET_PTR(sub_root_c)->right) {
+-			GET_PTR(sub_root_c)->right = up_from_leftmost_rc(GET_PTR(sub_root_c)->right, &sub_root_c, ctx);
+-			GET_PTR(sub_root_c)->left = GET_PTR(*rm)->left;
++			/*
++			 * evaluation-order-safe splice: P (the successor, leftmost
++			 * node of N's right subtree) replaces N; P->right = N's
++			 * right subtree with P unlinked, P->left = N's left subtree.
++			 * (The original relied on the assignment target being
++			 * re-read after up_from_leftmost_rc overwrote sub_root_c
++			 * through &sub_root_c - unspecified evaluation order, which
++			 * silently drops subtrees on some compilers.)
++			 */
++			rbtreeNode_t* np = sub_root_c;
++			rbtreeNode_t* pp = NULL;
++			rbtreeNode_t* nr = up_from_leftmost_rc(GET_PTR(np)->right, &pp, ctx);
++			if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED)
++				PAINT_BLACK(pp);
++			GET_PTR(pp)->right = nr;
++			GET_PTR(pp)->left = GET_PTR(np)->left;
++			sub_root_c = pp;
+ 			if (*ctx & (1 << CTX_BB)) {
+ 				sub_root_c = resolve_black_black(sub_root_c, CTX_RIGHT, ctx);
+ 			}
+ 			return sub_root_c;
+ 		}
++		if (GET_COLOR(sub_root_c) == BLACK)
++			*ctx |= (1 << CTX_BB);
+ 		return NULL;
+ 	}
+ 	GET_PTR(sub_root_c)->left = delete_lm_rc(GET_PTR(sub_root_c)->left, rm, ctx,
+@@ -350,14 +430,27 @@ static rbtreeNode_t* delete_rm_rc(rbtreeNode_t* sub_root_c,
+ 			// otherwise, perform default hole handling
+ 		}
+ 		if (GET_PTR(sub_root_c)->left) {
+-			GET_PTR(sub_root_c)->left = up_from_rightmost_rc(
+-					GET_PTR(sub_root_c)->left, &sub_root_c, ctx);
+-			GET_PTR(sub_root_c)->right = GET_PTR(*rm)->right;
++			/*
++			 * evaluation-order-safe splice: P (the predecessor, rightmost
++			 * node of N's left subtree) replaces N; P->left = N's left
++			 * subtree with P unlinked, P->right = N's right subtree.
++			 * (See delete_lm_rc for the evaluation-order bug this fixes.)
++			 */
++			rbtreeNode_t* np = sub_root_c;
++			rbtreeNode_t* pp = NULL;
++			rbtreeNode_t* nl = up_from_rightmost_rc(GET_PTR(np)->left, &pp, ctx);
++			if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED)
++				PAINT_BLACK(pp);
++			GET_PTR(pp)->left = nl;
++			GET_PTR(pp)->right = GET_PTR(np)->right;
++			sub_root_c = pp;
+ 			if (*ctx & (1 << CTX_BB)) {
+ 				sub_root_c = resolve_black_black(sub_root_c, CTX_LEFT, ctx);
+ 			}
+ 			return sub_root_c;
+ 		}
++		if (GET_COLOR(sub_root_c) == BLACK)
++			*ctx |= (1 << CTX_BB);
+ 		return NULL;
+ 	}
+ 	GET_PTR(sub_root_c)->right = delete_rm_rc(GET_PTR(sub_root_c)->right, rm,
+-- 
+2.55.0.windows.5
+
+From 2895bb8227087ddea22427cb7bb1dcdfb6f56bca Mon Sep 17 00:00:00 2001
+From: fritzprix <innocentevil0914@gmail.com>
+Date: Tue, 8 Dec 2026 16:38:46 +0900
+Subject: [PATCH 2/2] fix(rbtree): backport cdsl#68 audit fixes to 0.2.x delete
+ paths
+
+Ports the two audit fixes from the 0.3.x line (b0960ef, cdsl#68)
+onto this branch, which still carries the pre-audit hotfix state:
+
+1. Splice color inheritance (all 4 sites: delete_rc left/right,
+   delete_lm_rc, delete_rm_rc): paint the in-order neighbour with
+   the deleted node's color unconditionally - PAINT_COLOR(pp,
+   GET_COLOR(np)) - replacing the one-sided BLACK<-RED handling
+   that left a black-height surplus when a RED node was replaced
+   by a BLACK neighbour.
+
+2. resolve_black_black() rewritten as the CLRS 13.3 delete fix-up:
+   the one-child-NULL early return is gone; a red sibling is
+   rotated toward with the repaint applied AFTER the rotation (the
+   rotation helpers apply the insert-path update_color() heuristic
+   which the fix-up must overwrite); black sibling + red far nephew
+   lets the new subtree root inherit the original parent's color
+   instead of an unconditional PAINT_RED (which created red-red
+   violations and dropped black height); black sibling + black
+   nephews repaints the sibling RED in BOTH directions and
+   propagates CTX_BB upward; a NULL sibling drops the alert instead
+   of corrupting.
+
+Verified with the randomized invariant fuzz used for the 0.3.x
+audit (BST order, exact node set, root-black, no red-red adjacency,
+uniform black-height and the 2*log2(n+1) depth bound checked after
+every operation), compiled against the 0.2.x headers:
+
+  - this branch as of a85f559: FAIL, 21067 violations - black-height
+    loss on delete including the deterministic audit repro
+    (insert 1..10, delete 8); W5 depth degraded to 1150 over 5000
+    interleaved ops;
+  - pristine b6144e0 (pre-hotfix): FAIL, 23250 violations - adds
+    red-root-on-insert violations on top of the delete losses;
+  - this commit: CLEAN, 0 violations across all five sweeps.
+
+Also validated in-tree through wtree PR#17 (cross-thread free):
+same-thread, thread-exit and the 648-chunk cross-thread stress
+tests pass with verify_errors=0.
+
+Backport of: b0960ef (fix/rbtree-delete-corruption-0.3, cdsl#68)
+---
+ source/cdsl_rbtree.c | 281 +++++++++++++++++++++----------------------
+ 1 file changed, 140 insertions(+), 141 deletions(-)
+
+diff --git a/source/cdsl_rbtree.c b/source/cdsl_rbtree.c
+index 43a93f6..2a77029 100644
+--- a/source/cdsl_rbtree.c
++++ b/source/cdsl_rbtree.c
+@@ -310,13 +310,15 @@ static rbtreeNode_t* delete_rc(rbtreeNode_t* sub_root_c, trkey_t key,	rbtreeNode
+ 		rbtreeNode_t* np = sub_root_c;
+ 		rbtreeNode_t* pp = NULL;
+ 		rbtreeNode_t* nl = up_from_rightmost_rc(GET_PTR(np)->left, &pp, ctx);
+-		if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED) {
+-			/*
+-			 * P inherits N's color: a red P moving into the slot of a
+-			 * black N would lose one black height on every path.
+-			 */
+-			PAINT_BLACK(pp);
+-		}
++		/*
++		 * P inherits N's color unconditionally: a red P moving into
++		 * the slot of a black N would lose one black height on every
++		 * path, and a black P moving into the slot of a red N would
++		 * add one.  Any black-height deficit left inside the shrunk
++		 * sub-tree is reported through ctx (CTX_BB) and resolved by
++		 * resolve_black_black() below.
++		 */
++		PAINT_COLOR(pp, GET_COLOR(np));
+ 		GET_PTR(pp)->left = nl;
+ 		GET_PTR(pp)->right = GET_PTR(np)->right;
+ 		sub_root_c = pp;
+@@ -333,9 +335,8 @@ static rbtreeNode_t* delete_rc(rbtreeNode_t* sub_root_c, trkey_t key,	rbtreeNode
+ 		rbtreeNode_t* np = sub_root_c;
+ 		rbtreeNode_t* pp = NULL;
+ 		rbtreeNode_t* nr = up_from_leftmost_rc(GET_PTR(np)->right, &pp, ctx);
+-		if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED) {
+-			PAINT_BLACK(pp);
+-		}
++		/* P inherits N's color unconditionally (see the left branch above) */
++		PAINT_COLOR(pp, GET_COLOR(np));
+ 		GET_PTR(pp)->right = nr;
+ 		GET_PTR(pp)->left = GET_PTR(np)->left;
+ 		sub_root_c = pp;
+@@ -387,8 +388,8 @@ static rbtreeNode_t* delete_lm_rc(rbtreeNode_t* sub_root_c, rbtreeNode_t** rm, u
+ 			rbtreeNode_t* np = sub_root_c;
+ 			rbtreeNode_t* pp = NULL;
+ 			rbtreeNode_t* nr = up_from_leftmost_rc(GET_PTR(np)->right, &pp, ctx);
+-			if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED)
+-				PAINT_BLACK(pp);
++			/* P inherits N's color unconditionally (see delete_rc) */
++			PAINT_COLOR(pp, GET_COLOR(np));
+ 			GET_PTR(pp)->right = nr;
+ 			GET_PTR(pp)->left = GET_PTR(np)->left;
+ 			sub_root_c = pp;
+@@ -439,8 +440,8 @@ static rbtreeNode_t* delete_rm_rc(rbtreeNode_t* sub_root_c,
+ 			rbtreeNode_t* np = sub_root_c;
+ 			rbtreeNode_t* pp = NULL;
+ 			rbtreeNode_t* nl = up_from_rightmost_rc(GET_PTR(np)->left, &pp, ctx);
+-			if (GET_COLOR(np) == BLACK && GET_COLOR(pp) == RED)
+-				PAINT_BLACK(pp);
++			/* P inherits N's color unconditionally (see delete_rc) */
++			PAINT_COLOR(pp, GET_COLOR(np));
+ 			GET_PTR(pp)->left = nl;
+ 			GET_PTR(pp)->right = GET_PTR(np)->right;
+ 			sub_root_c = pp;
+@@ -650,157 +651,155 @@ static rbtreeNode_t* resolve_black_black(rbtreeNode_t* parent_c, uint8_t dir_ctx
+ 	if (!parent_c) {
+ 		return NULL;
+ 	}
+-	rbtreeNode_t** sibling = NULL;
+ 
+-	if (!GET_PTR(parent_c)->left || !GET_PTR(parent_c)->right) {
++	/*
++	 * The double-black position is the dir_ctx-side child slot of
++	 * parent_c: it still holds a node, or it became NULL when a black
++	 * leaf was deleted out of it.  The sibling on the opposite side and
++	 * its two nephews drive the classic red-black delete fix-up
++	 * (CLRS 13.3).  NIL slots count as black throughout.  A case either
++	 * absorbs the extra black inside this sub-tree or moves it up to
++	 * the caller by re-raising the CTX_BB alert.
++	 */
++	rbtreeNode_t** sibling = ((dir_ctx & 1) == CTX_LEFT)
++								  ? &GET_PTR(parent_c)->right
++								  : &GET_PTR(parent_c)->left;
++	uint8_t dir_is_left = (uint8_t)(((dir_ctx & 1) == CTX_LEFT) ? 1 : 0);
++
++	if (!GET_PTR(*sibling)) {
+ 		/*
+-		 * if this node is leaf it's one of below
+-		 *        p                        p
+-		 *      /   \          or        /   \          or
+-		 *   nl(bb)  nl                 nl   nl(bb)
+-		 *
+-		 *
+-		 *        p                        p
+-		 *      /   \          or        /   \
+-		 *   s0(bb)  nl                 nl   s0(bb)
++		 * No sibling to work with.  This can only be reached when a
++		 * splice removed the last node of a sub-tree whose black
++		 * heights already cancel out (a red node replaced by its black
++		 * in-order neighbour, or vice versa - see the splice sites in
++		 * delete_rc/delete_lm_rc/delete_rm_rc).  There is nothing to
++		 * rebalance here; drop the alert instead of corrupting the
++		 * tree with a bogus fix-up.
+ 		 */
+-		if (GET_COLOR(parent_c) == RED) {
+-			/*
+-			 * just repaint p into black, if p is red luckily.
+-			 * otherwise, just return and caller might be deal with double black
+-			 */
+-			PAINT_BLACK(parent_c);
+-			*ctx = (1 << CTX_BB);
+-			return parent_c;
+-		}
+ 		*ctx &= ~(1 << CTX_BB);
+ 		return parent_c;
+ 	}
+ 
+-	if ((dir_ctx & 1) == CTX_LEFT) {
+-		/*
+-		 *  check right sibling
+-		 */
+-		sibling = &GET_PTR(parent_c)->right;
+-		if ((GET_COLOR(GET_PTR(*sibling)->left) == BLACK)
+-				&& (GET_COLOR(GET_PTR(*sibling)->right) == BLACK)) {
+-			if (GET_COLOR(*sibling) == BLACK) {
+-				/*
+-				 * black sibling with black children
+-				 * depend on parent color there are two option
+-				 */
+-				if (GET_COLOR(parent_c) == BLACK) {
+-					/*
+-					 * parent is black
+-					 * then all the nodes in sub-tree are black
+-					 * in this case, can't resolved within this sub-tree
+-					 */
+-					*ctx |= (1 << CTX_BB);
+-					return parent_c;
+-				} else {
+-					/*
+-					 * parent is red
+-					 * then just repaint the sibling into red and black-black resolved
+-					 */
++	for (;;) {
++		rbtreeNode_t* sib = *sibling;
+ 
+-					PAINT_BLACK(parent_c);
+-					PAINT_COLOR(*sibling, RED);
+-					*ctx &= ~(1 << CTX_BB);
+-					return parent_c;
+-				}
++		if (GET_COLOR(sib) == RED) {
++			/*
++			 * Case 1: red sibling.  The parent must be black (no
++			 * red-red adjacency) and both nephews are black.  Swap
++			 * the colors, rotate the parent toward the sibling and
++			 * re-run the fix-up at the old parent: the double black
++			 * is still in the old parent's dir-side child, while the
++			 * rotated sibling becomes the sub-tree root.
++			 */
++			rbtreeNode_t* old_parent_c;
++			rbtreeNode_t* resolved_c;
++			if (dir_is_left) {
++				parent_c = rotate_left(parent_c);
+ 			} else {
+-				/*
+-				 * red sibling with black children
+-				 *
+-				 * paint sibling black
+-				 */
+-				PAINT_BLACK(*sibling);
+-				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
++				parent_c = rotate_right(parent_c);
+ 			}
+-		} else {
++			old_parent_c = dir_is_left ? GET_PTR(parent_c)->left
++								   : GET_PTR(parent_c)->right;
+ 			/*
+-			 * one or more child of sibling(right) is red
+-			 * obviously, the sibling is black because successive red
+-			 * is not allowed in red black tree
+-			 * so we assume sibling is black here
+-			 *
++			 * Paint after the rotation: the rotation helpers apply the
++			 * insert-path update_color() heuristic to the moved nodes
++			 * and the delete fix-up must overwrite it with exactly the
++			 * colors this case requires.
+ 			 */
+-
+-			if (GET_COLOR(GET_PTR(*sibling)->right) == RED) {
+-				/* resolve double black like below
+-				 *       p                    s1(r)
+-				 *      /  \                 /   \
+-				 *  s0(bb) s1(b)       -->  p(b)  c(b)
+-				 *           \             /
+-				 *           c(r)         s0(b)
+-				 */
+-				parent_c = rotate_left(parent_c);
+-				PAINT_RED(parent_c);
+-				PAINT_BLACK(GET_PTR(parent_c)->left);
+-				PAINT_BLACK(GET_PTR(parent_c)->right);
+-
+-				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
++			PAINT_COLOR(old_parent_c, RED);
++			PAINT_COLOR(parent_c, BLACK);
++			resolved_c = resolve_black_black(old_parent_c, dir_ctx, ctx);
++			/*
++			 * Re-link the resolved fragment under the rotated root.
++			 * If the recursion re-raised CTX_BB, the double black now
++			 * sits in the dir-side child of the returned root, which
++			 * is exactly what the caller contract expects.
++			 */
++			if (dir_is_left) {
++				GET_PTR(parent_c)->left = resolved_c;
+ 			} else {
+-				/* resolve double black like below
+-				 *       p                  p                  c(r)
+-				 *      /  \              /   \               /    \
+-				 *  s0(bb) s1(b)    --> s0(bb) c(r)    -->  p(b)   s1(b)
+-				 *         /                     \          /
+-				 *       c(r)                    s1(b)    s0(b)
+-				 */
+-				*sibling = rotate_right(*sibling);
+-				parent_c = rotate_left(parent_c);
+-				PAINT_RED(parent_c);
+-				PAINT_BLACK(GET_PTR(parent_c)->left);
+-				PAINT_BLACK(GET_PTR(parent_c)->right);
+-				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
++				GET_PTR(parent_c)->right = resolved_c;
+ 			}
++			return parent_c;
+ 		}
+-	} else {
++
+ 		/*
+-		 *  check right sibling
++		 * Black sibling.  "near" is the nephew on the double-black
++		 * side, "far" is the other one.
+ 		 */
+-		sibling = &GET_PTR(parent_c)->left;
+-		if ((GET_COLOR(GET_PTR(*sibling)->left) == BLACK)
+-				&& (GET_COLOR(GET_PTR(*sibling)->right) == BLACK)) {
+-			if (GET_COLOR(*sibling) == BLACK) {
+-				if (GET_COLOR(parent_c) == BLACK) {
+-					PAINT_COLOR(*sibling, RED);
+-					return parent_c;
++		{
++			rbtreeNode_t* near_nephew_c = dir_is_left ? GET_PTR(sib)->left : GET_PTR(sib)->right;
++			rbtreeNode_t* far_nephew_c = dir_is_left ? GET_PTR(sib)->right : GET_PTR(sib)->left;
++
++			if (GET_COLOR(far_nephew_c) == RED) {
++				/*
++				 * Case 4: black sibling with a red far nephew.
++				 * Rotate the parent toward the sibling, then
++				 * restore colors: the sibling takes the parent's
++				 * original color, the parent and the far nephew
++				 * turn black.  The extra black is absorbed here.
++				 */
++				uint8_t parent_color = GET_COLOR(parent_c);
++				rbtreeNode_t* new_root_c;
++				if (dir_is_left) {
++					new_root_c = rotate_left(parent_c);
+ 				} else {
+-					PAINT_BLACK(parent_c);
+-					PAINT_COLOR(*sibling, RED);
+-					*ctx &= ~(1 << CTX_BB);
+-					return parent_c;
++					new_root_c = rotate_right(parent_c);
+ 				}
+-			} else {
+-				PAINT_BLACK(*sibling);
++				PAINT_COLOR(new_root_c, parent_color);
++				PAINT_COLOR(GET_PTR(new_root_c)->left, BLACK);
++				PAINT_COLOR(GET_PTR(new_root_c)->right, BLACK);
+ 				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
++				return new_root_c;
+ 			}
+-		} else {
+-			if (GET_COLOR(GET_PTR(*sibling)->left) == RED) {
+-				parent_c = rotate_right(parent_c);
+-				PAINT_RED(parent_c);
+-				PAINT_BLACK(GET_PTR(parent_c)->left);
+-				PAINT_BLACK(GET_PTR(parent_c)->right);
+-				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
+-			} else {
+-				*sibling = rotate_left(*sibling);
+-				parent_c = rotate_right(parent_c);
+-				PAINT_RED(parent_c);
+-				PAINT_BLACK(GET_PTR(parent_c)->left);
+-				PAINT_BLACK(GET_PTR(parent_c)->right);
+-				*ctx &= ~(1 << CTX_BB);
+-				return parent_c;
++
++			if (GET_COLOR(near_nephew_c) == RED) {
++				/*
++				 * Case 3: black sibling with a red near nephew and
++				 * a black far nephew.  Rotate the sibling around the
++				 * near nephew and swap their colors; the result is a
++				 * case-4 shape (the old sibling becomes the red far
++				 * nephew), so run the loop again.
++				 */
++				if (dir_is_left) {
++					*sibling = rotate_right(sib);
++					PAINT_COLOR(*sibling, BLACK);
++					PAINT_COLOR(GET_PTR(*sibling)->right, RED);
++				} else {
++					*sibling = rotate_left(sib);
++					PAINT_COLOR(*sibling, BLACK);
++					PAINT_COLOR(GET_PTR(*sibling)->left, RED);
++				}
++				continue;
+ 			}
+ 		}
++
++		/*
++		 * Case 2: black sibling with two black (or NULL) nephews.
++		 */
++		if (GET_COLOR(parent_c) == RED) {
++			/*
++			 * Red parent: repaint it black and the sibling red.
++			 * The extra black is absorbed inside this sub-tree and
++			 * the double black is resolved.
++			 */
++			PAINT_COLOR(parent_c, BLACK);
++			PAINT_COLOR(*sibling, RED);
++			*ctx &= ~(1 << CTX_BB);
++			return parent_c;
++		}
++
++		/*
++		 * Black parent: repaint the sibling red and move the
++		 * double black up to the parent; the caller walks the alert
++		 * toward the root (the delete entry points repaint the root
++		 * black afterwards).
++		 */
++		PAINT_COLOR(*sibling, RED);
++		*ctx |= (1 << CTX_BB);
++		return parent_c;
+ 	}
+-	return NULL;
+ }
+ 
+ static rbtreeNode_t* up_from_rightmost_rc(rbtreeNode_t* node, rbtreeNode_t** rm, uint8_t* ctx) {
+-- 
+2.55.0.windows.5
+

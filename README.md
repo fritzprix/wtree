@@ -6,6 +6,39 @@
 
 ## Detail
 
+## Threading model
+> Allocation state (quantum / bestfit / segment caches) is thread-local:
+> each thread allocates and frees its own chunks without any locking.
+>
+> Freeing a chunk that another thread allocated is supported (issue #9).
+> Foreign chunks are not touched in place; they are handed off through a
+> small global registry plus per-thread handoff queues (see `xfree`).
+> The owning thread drains its queue at its next allocation/free/realloc
+> entry point and returns the memory to its own caches.
+>
+> **Cross-thread `yam_realloc` / `yam_malloc_size`:**
+> Calling `yam_realloc()` on a chunk owned by another thread fails cleanly
+> (returns `NULL` and leaves the original block intact) because the owning
+> thread's lock-free allocator metadata cannot be read safely from another
+> thread. Call `yam_realloc()` on the owning thread (or allocate + copy +
+> `yam_free()` explicitly).
+>
+> **Thread exit & lifetime caveat:**
+> When a thread exits, `yam_destroy()` unregisters its segments and
+> immediately `munmap`s them back to the OS. Consequently:
+> - Chunks allocated by a thread must not be accessed after that thread exits.
+> - Post-exit `yam_free()` of an exited thread's chunks is a safe no-op
+>   only while the OS has not reused that virtual address range for another
+>   thread's `mmap` segment (inherent ABA limitation of `munmap`-on-exit
+>   without orphan-segment retention). Free foreign chunks before their
+>   owning thread exits whenever concurrent threads may map new segments.
+>
+> Diagnostics (off by default, zero cost when off):
+> - `QUANTUM_VERIFY=1` runs a structural self-check of the quantum
+>   allocator (per-class trees vs. address index, ordering, parent links)
+>   after every malloc/calloc/realloc/free.
+> - `QUANTUM_TRACE=1` traces quantum slab add/drop events to stderr.
+
 ## Dependencies
 ```
 clang-3.6

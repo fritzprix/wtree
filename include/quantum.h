@@ -46,6 +46,13 @@ extern void quantum_try_purge_cache(quantumRoot_t* root);
 extern void quantum_cleanup(quantumRoot_t* root);
 extern void quantum_print(quantumRoot_t* root);
 extern size_t quantum_size(quantumRoot_t* root, void* chunk);
+/*
+ * debug helper: verify that the global address-lookup rbtree (addr_rbroot)
+ * and the per-class slab trees stay perfectly in sync. Controlled by the
+ * QUANTUM_VERIFY environment variable; returns 0 when disabled or healthy,
+ * non-zero (and prints diagnostics) on any inconsistency.
+ */
+extern int quantum_debug_verify(quantumRoot_t* root, const char* where);
 
 
 #ifdef __cplusplus

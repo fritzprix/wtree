@@ -263,7 +263,11 @@ static wtreeNode_t* insert_rc(wtreeRoot_t* root, wtreeNode_t* parent, wtreeNode_
 	} else {
 		if((parent->top - parent->size) == item->top) {
 			if(parent->base_size) {
-				parent->base_size += item->base_size;
+				if(item->base_size) {
+					if(root->adapter->onremoved) root->adapter->onremoved(parent, root->ext_ctx, TRUE);
+					parent->base_size += item->base_size;
+					if(root->adapter->onadded) root->adapter->onadded(parent, root->ext_ctx);
+				}
 			}
 			else if(item->base_size) {
 				parent->left = insert_rc(root, parent->left, item, compact,depth);
@@ -542,7 +546,15 @@ static wtreeNode_t* merge_from_rightend(wtreeRoot_t* root, wtreeNode_t* right,wt
 	if(right->right) return right;
 	while(right && ((merger->top - merger->size) == right->top)) {
 		if(merger->base_size){
-			merger->base_size += right->base_size;
+			if(right->base_size) {
+				if(root->adapter->onremoved) root->adapter->onremoved(right, root->ext_ctx, TRUE);
+				if(root->adapter->onremoved) root->adapter->onremoved(merger, root->ext_ctx, TRUE);
+				merger->base_size += right->base_size;
+				merger->size += right->size;
+				if(root->adapter->onadded) root->adapter->onadded(merger, root->ext_ctx);
+				right = right->left;
+				continue;
+			}
 		}
 		else if(right->base_size) {
 			return right;
