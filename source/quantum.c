@@ -106,7 +106,7 @@ static void quantum_node_print(quantumNode_t* qnode,int level);
  * ---------------------------------------------------------------------- */
 #define DBG_MAX_NODES 4096
 
-static __thread quantumNode_t* dbg_arr[DBG_MAX_NODES];
+static __thread quantumNode_t** dbg_arr = NULL;
 static __thread int dbg_n;
 static __thread void* dbg_cover_chunk;
 static __thread int dbg_covered_rb;
@@ -118,14 +118,14 @@ static DECLARE_TRAVERSE_CALLBACK(dbg_collect_addr_cb) {
 	if(!node)
 		return TRAVERSE_BREAK;
 	quantumNode_t* qnode = container_of(node, quantumNode_t, addr_rbnode);
-	if(dbg_n >= DBG_MAX_NODES)
+	if(!dbg_arr || dbg_n >= DBG_MAX_NODES)
 		return TRAVERSE_BREAK;   /* also stops runaway traversals (cycles) */
 	dbg_arr[dbg_n++] = qnode;
 	return TRAVERSE_OK;
 }
 
 static void dbg_collect_class_rc(quantumNode_t* q, int depth) {
-	if(!q || depth >= DBG_MAX_NODES || dbg_n >= DBG_MAX_NODES)
+	if(!q || !dbg_arr || depth >= DBG_MAX_NODES || dbg_n >= DBG_MAX_NODES)
 		return;
 	dbg_collect_class_rc(q->left, depth + 1);
 	if(dbg_n < DBG_MAX_NODES)
@@ -307,17 +307,19 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 		return 0;
 
 	/*
-	 * Allocate the two sort scratch arrays via mmap instead of placing 64 KB
-	 * on the thread stack (safe on small custom pthread stacks and avoids
+	 * Allocate the collection and sort scratch arrays via mmap instead of
+	 * placing 96 KB on the thread stack or in static TLS (zero TLS cost when
+	 * QUANTUM_VERIFY is off, safe on small custom pthread stacks, and avoids
 	 * re-entering libc malloc).
 	 */
-	size_t scratch_sz = sizeof(quantumNode_t*) * (size_t) DBG_MAX_NODES * 2;
+	size_t scratch_sz = sizeof(quantumNode_t*) * (size_t) DBG_MAX_NODES * 3;
 	quantumNode_t** scratch = (quantumNode_t**) mmap(NULL, scratch_sz,
 			PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if(scratch == MAP_FAILED)
 		return 0;
-	quantumNode_t** rb_sorted = scratch;
-	quantumNode_t** cl_sorted = scratch + DBG_MAX_NODES;
+	dbg_arr = scratch;
+	quantumNode_t** rb_sorted = scratch + DBG_MAX_NODES;
+	quantumNode_t** cl_sorted = scratch + DBG_MAX_NODES * 2;
 
 	/* collect from addr_rbroot in in-order (traversal order matters) */
 	dbg_n = 0;
@@ -385,6 +387,7 @@ int quantum_debug_verify(quantumRoot_t* root, const char* where) {
 		printf("VERIFY[%s]: thread %lx\n", where, (size_t) pthread_self());
 		quantum_print(root);
 	}
+	dbg_arr = NULL;
 	munmap(scratch, scratch_sz);
 	return errs;
 }

@@ -221,7 +221,9 @@ static DECLARE_ONREMOVED(segment_internal_onremoved) {
 
 	segment_t* segment = container_of(node, segment_t, cache_node);
 	segmentCache_t* segcache = (segmentCache_t*) ext_ctx;
-	cdsl_rbtreeDelete(&segcache->addr_rbroot, segment->addr_node.key);
+	if(segment->cache_node.base_size) {
+		cdsl_rbtreeDelete(&segcache->addr_rbroot, segment->addr_node.key);
+	}
 }
 
 static DECLARE_ONALLOCATE(segment_internal_mapper) {

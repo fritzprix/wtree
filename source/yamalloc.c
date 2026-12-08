@@ -78,12 +78,13 @@ void* yam_malloc(size_t sz) {
 }
 
 void* yam_realloc(void* chunk, size_t sz) {
-	if(!pt_cache.bestfit_alloc) {
-		yam_bootstrap();
-	}
 	if(!chunk) return yam_malloc(sz);
 	if(!sz) {
 		yam_free(chunk);
+		return NULL;
+	}
+	if(!pt_cache.bestfit_alloc) {
+		/* thread never allocated: chunk is foreign/invalid, avoid 32 MB bootstrap */
 		return NULL;
 	}
 	yam_drain_foreign();
@@ -127,12 +128,14 @@ void* yam_calloc(size_t sz, size_t cnt) {
 	}
 	yam_drain_foreign();
 	size_t tsz = sz * cnt;
-	void* chunk;
+	void* chnk;
 	if(QUANTUM_MAX < tsz) {
-		return memset(bfit_reclaim_chunk(pt_cache.bestfit_alloc, tsz),0,tsz);
+		chnk = bfit_reclaim_chunk(pt_cache.bestfit_alloc, tsz);
+	} else {
+		chnk = quantum_reclaim_chunk(&pt_cache.quantum_alloc, tsz);
+		quantum_debug_verify(&pt_cache.quantum_alloc, "calloc");
 	}
-	void* chnk = quantum_reclaim_chunk(&pt_cache.quantum_alloc, tsz);
-	quantum_debug_verify(&pt_cache.quantum_alloc, "calloc");
+	if(!chnk) return NULL;
 	return memset(chnk, 0, tsz);
 }
 

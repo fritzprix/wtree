@@ -48,6 +48,7 @@ static atomic_int	 g_live_bootstrapped = 0;
 static atomic_int	 g_owners_done = 0;
 static atomic_int	 g_foreign_done = 0;
 static atomic_int	 g_free_count = 0;
+static atomic_int	 g_verified_count = 0;
 static atomic_int	 g_verify_errors = 0;
 
 static long read_vmrss_kb(void) {
@@ -149,8 +150,8 @@ static void* owner_thread(void* arg) {
 		return NULL;
 	}
 
-	/* live owners: wait until the foreign threads are gone, then verify */
-	while(!atomic_load(&g_foreign_done))
+	/* live owners: wait until ALL foreign threads are gone, then verify */
+	while(atomic_load(&g_foreign_done) < N_FOREIGN)
 		usleep(100);
 
 	int verified = 0;
@@ -171,6 +172,7 @@ static void* owner_thread(void* arg) {
 	}
 	pthread_mutex_unlock(&g_reg_lock);
 	printf("owner %d verified %d surviving chunks\n", tid, verified);
+	atomic_fetch_add(&g_verified_count, verified);
 	atomic_fetch_add(&g_owners_done, 1);
 	return NULL;
 }
@@ -187,10 +189,15 @@ static void* foreign_thread(void* arg) {
 
 		int idx = (int)(rand_r(&rng) % (unsigned) n);
 		int expect = 0;
-		int claimed;
+		int claimed = 0;
+		void* ptr = NULL;
 		pthread_mutex_lock(&g_reg_lock);
-		claimed = atomic_compare_exchange_strong(&g_chunks[idx].freed, &expect, 1);
-		void* ptr = claimed ? g_chunks[idx].ptr : NULL;
+		/* Leave a subset of live-owner chunks un-freed so the quiescent
+		 * verification phase actually runs check_pattern() on survivors. */
+		if((idx % 4 != 0) || g_chunks[idx].owner == EARLY_EXIT_OWNER) {
+			claimed = atomic_compare_exchange_strong(&g_chunks[idx].freed, &expect, 1);
+			if(claimed) ptr = g_chunks[idx].ptr;
+		}
 		pthread_mutex_unlock(&g_reg_lock);
 		if(!claimed) continue;
 
@@ -259,11 +266,16 @@ int main(void) {
 	long rss1 = read_vmrss_kb();
 	int errors = atomic_load(&g_verify_errors);
 	int xfreed = atomic_load(&g_free_count);
-	printf("stress done: chunks=%d cross_freed=%d verify_errors=%d rss %ld -> %ld -> %ld kB\n",
-			g_chunk_cnt, xfreed, errors, rss0, rss_mid, rss1);
+	int verified_total = atomic_load(&g_verified_count);
+	printf("stress done: chunks=%d cross_freed=%d verified=%d verify_errors=%d rss %ld -> %ld -> %ld kB\n",
+			g_chunk_cnt, xfreed, verified_total, errors, rss0, rss_mid, rss1);
 
 	if(xfreed == 0) {
 		printf("FAIL: no cross-thread frees happened\n");
+		return 1;
+	}
+	if(verified_total == 0) {
+		printf("FAIL: no surviving chunks were verified\n");
 		return 1;
 	}
 	if(errors != 0) {
